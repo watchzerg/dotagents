@@ -27,3 +27,4 @@
 - 存在可并行的独立子任务，或需要跨多文件阅读而只要结论时，拆给子 agent；拆分成本高于收益时自己做。子 agent 可继续委派；harness 不支持子 agent 时，由主会话按同样步骤顺序完成。
 - harness 支持为子 agent 指定模型时，每次调用都通过工具参数显式指定，不写进 prompt 文本代替，不依赖默认继承。各 harness 的取值：
   - Claude Code：Agent 工具的 `model` 取 haiku、sonnet、opus 之一；所有层级的子 agent 均不得使用 Fable 系列模型。
+- Claude Code 主会话中，设计、规划、调度与验收自己做；执行类子任务读取 `~/.agents/skills/delegate/references/workflow.md` 并按其交给外部 CLI agent。其他 harness 与被委派的 worker 不执行该流程。
