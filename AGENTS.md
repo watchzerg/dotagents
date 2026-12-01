@@ -22,8 +22,9 @@
 - 本仓库不是 `setup-project` 的产物：不套用其模板结构，不向本仓库写入模板文件；修改模板和 overlay 只影响之后初始化的项目。
 - 三个 `AGENTS.md` 用途不同，改动前先确认目标：根目录的约束本仓库维护；`global/AGENTS.md` 安装为用户级规则；`skills/setup-project/templates/AGENTS.md` 是写入目标项目的模板。
 - 跨项目使用的 skill 放 `skills/<name>/`，重新执行 setup 建立链接；仅本仓库使用的 skill 放 `.agents/skills/`，不安装到用户目录，`.claude/skills` 中不另放文件。
-- `skills/<name>/` 整目录链接到用户环境，只放运行时内容：`SKILL.md`、脚本、模板，以及 agent 执行时按需读取的 `references/`。测试放 `tests/<name 下划线形式>/`（如 `tests/setup_project/`），设计说明与调研放 `docs/skills/<name>/`；`SKILL.md` 只写给执行 skill 的 agent。
+- `skills/<name>/` 整目录链接到用户环境，只放运行时内容：`SKILL.md`、脚本、模板、agent 执行时按需读取的 `references/`，以及 harness 专用的 skill 配置（如 `agents/openai.yaml`）。测试放 `tests/<name 下划线形式>/`（如 `tests/setup_project/`），设计说明与调研放 `docs/skills/<name>/`；`SKILL.md` 只写给执行 skill 的 agent。
 - `SKILL.md` frontmatter 的 `description` 常驻 agent 上下文，统一用英文：先写做什么，再写触发场景，必要时用一句话指向易混淆的相邻 skill；带 `disable-model-invocation: true` 的 skill 只写给人看的一行摘要，不列触发场景；值加双引号，因为英文冒号会破坏 YAML 解析。
+- 只允许用户调用的 skill 同时用两种写法：`SKILL.md` frontmatter 设 `disable-model-invocation: true`（Claude Code 等认这个字段），skill 目录下放 `agents/openai.yaml` 写 `policy: allow_implicit_invocation: false`（Codex 不认 frontmatter 字段，只认这个文件；用 `$skill` 显式调用仍有效）。用户级与 `.agents/skills/` 下的 skill 都适用。
 
 ## 维护边界
 
