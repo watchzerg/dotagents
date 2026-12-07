@@ -237,6 +237,19 @@ def test_flat_plan_apply_and_undo(tmp_path: Path) -> None:
     assert snapshot(root) == original
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("01[作者乙] 作品 1-3 .pdf", "[作者乙] 作品 1-3"),
+        ("002 作品.pdf", "作品"),
+        ("02[作者乙] 作品", "02[作者乙] 作品"),
+        ("作品 (1).pdf", "作品 (1).pdf"),
+    ],
+)
+def test_flat_cleans_converted_pdf_names(name: str, expected: str) -> None:
+    assert comics.flat_name(name, {})[0].base == expected
+
+
 def test_flat_scan_reports_author_hints(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root, library = tmp_path / "平铺库", tmp_path / "作者库"
     for name in ("[作者乙] 一", "[社团 (作者乙)] 二", "[作者乙] 三", "[作者丁] 四", "五"):

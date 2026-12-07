@@ -25,6 +25,8 @@ FREQUENT_WORKS = 3
 BRACKETS = {"[": "]", "(": ")", "（": "）", "【": "】"}
 WBEST = re.compile(r"\[wbest\]", re.IGNORECASE)
 DUP = re.compile(r"\[dup-([0-9a-f]{4})\]", re.IGNORECASE)
+# 由 PDF 转成的图片目录：`01[作者] 标题.pdf`，序号与扩展名同时出现才清理。
+PDF_DIR = re.compile(r"\d{2,3}(?!\d)\s*(.*\S)\s*\.pdf", re.IGNORECASE)
 COLLECTION = re.compile(r"\[collection\]$", re.IGNORECASE)
 LANGUAGES = {
     "ZH": "Chinese|CN|ZH|中国翻訳|中国翻译|中國翻譯|中国語|中文|中文版|汉化|漢化",
@@ -684,6 +686,8 @@ def flat_name(
     dup = DUP.search(value)
     wbest = bool(WBEST.search(value) or (title and WBEST.search(title)))
     value = author_parts(DUP.sub("", nfc(title) if title else value))[0]
+    if converted := PDF_DIR.fullmatch(value):
+        value = converted[1]
     value, language = language_parts(value, lang)
     author = None
     span = leading_tag(value)
