@@ -1,6 +1,6 @@
 ---
 name: organize-comics
-description: "Organize a comic library (author/work or flat layout): flatten nesting, normalize author prefixes and language suffixes, with undo."
+description: "Organize a comic library (author/work or flat layout): flatten nesting, normalize author prefixes and language suffixes, gather frequent authors from flat libraries into the author library, with undo."
 disable-model-invocation: true
 ---
 
@@ -8,15 +8,26 @@ disable-model-invocation: true
 
 整理漫画库，作品名统一为 `[作者] 标题 [wbest] [ZH]`。脚本 `scripts/organize_comics.py` 负责扫描、命名、执行和撤销，模型负责判断嵌套类型、作者别名和语言。目录的移动和改名只经 `apply`、`undo` 完成；计划 JSON 只读。需要 `python3` 3.14+（只用标准库）。下文 `<脚本>` 指该脚本的完整路径；`<临时目录>` 用会话临时目录。
 
+## 范围
+
+传入的目录就是改动范围：
+
+- **单个库**（如 `Comic-BW`）：只走[整理步骤](#整理步骤)。
+- **父目录**：下面有约定的三个库，平铺库 `Comic-BW`、`Comic-Color`，作者库 `Comic-byAuthor`。先对三个库走整理步骤，再走[汇聚步骤](#汇聚步骤)。父目录下的其他目录保持原样。用户在调用时另外指定了库，以用户说的为准。约定的库缺任何一个就停下来问用户，不用名字相近的目录代替。
+
+## 布局
+
 支持两种布局，`scan` 与 `plan` 都要传 `--layout`：
 
 - `author`：总目录下是作者，作者目录下是作品。
 - `flat`：总目录下直接是作品。作品里的子目录是分卷、章节，不是独立作品。
 
-## 步骤
+## 整理步骤
 
-1. **确定总目录与布局**：路径取用户给出的；没给就问。布局以用户说的为准；没说就列出总目录和几个子目录的内容来判断，两种混杂或拿不准时问用户。
-2. **扫描**：运行 `python3 <脚本> scan "<总目录>" --layout <布局>`（不改动文件）。`flat` 且同级有 `<总目录名>-byAuthor` 时，加 `--author-library "<该目录>"`。
+传入父目录时，三个库各用一套决策、计划和日志文件（文件名带库名），共用一份别名表：第 2～4 步对每个库都做完，第 5 步合并成一次确认，再逐个执行和核对。没有改动的库不执行；三个库都没有改动、也没有要用户决定的事项时，跳过确认，直接汇聚。
+
+1. **确定总目录与布局**：路径取用户给出的；没给就问。约定的库按上文的布局；其他库的布局以用户说的为准；没说就列出总目录和几个子目录的内容来判断，两种混杂或拿不准时问用户。
+2. **扫描**：运行 `python3 <脚本> scan "<总目录>" --layout <布局>`（不改动文件）。
 3. **判断**：按[判断规则](#判断规则)写 `<临时目录>/decisions.json`，并列出别名表要新增的条目。别名表是 `${XDG_CONFIG_HOME:-~/.config}/organize-comics/authors.json`，格式 `{"作者名": ["别名", ...]}`。先把现有内容加新增条目写到 `<临时目录>/authors.json`，用户确认后再写回。
 4. **生成计划**（不改动文件）：
 
@@ -25,7 +36,7 @@ disable-model-invocation: true
    ```
 
    退出码 2 是决策无效，按提示修正。通读“原路径 → 新路径”，发现标题丢字、前缀重复或归属不对，就修正决策或别名表后重新生成；规则本身有错时停下报告用户。
-5. **请用户确认**：先写明按哪种布局处理，再列出作者目录的改名与合并、新增别名、每个嵌套目录的处理和理由、模型判断的语言、`foreign` 与 `errors`。`flat` 没有作者目录与嵌套处理，改为列出每条 `title` 修正、`no_author`、`frequent_authors` 与 `in_author_library`。作品改名给出各类数量和代表例子，并给出完整计划的路径。用户可以逐条改；未经确认不执行。
+5. **请用户确认**：先写明按哪种布局处理，再列出作者目录的改名与合并、新增别名、每个嵌套目录的处理和理由、模型判断的语言、`foreign` 与 `errors`。`flat` 没有作者目录与嵌套处理，改为列出每条 `title` 修正与 `no_author`。作品改名给出各类数量和代表例子，并给出完整计划的路径。用户可以逐条改；未经确认不执行。
 6. **执行**：把确认后的别名表写回，然后运行下面的命令。日志用于撤销，放在会话结束后仍保留的位置，文件名带时间。
 
    ```sh
@@ -34,6 +45,21 @@ disable-model-invocation: true
 
    退出码 2 表示目录已变化、未做改动，回到第 2 步。退出码 1 表示中途失败：报告原因和日志路径，由用户决定是否 `undo`。
 7. **核对**：用同一布局、不带 `--decisions` 再次 `plan`，应没有待执行的改动。向用户报告数量、未处理项、日志路径和撤销命令 `python3 <脚本> undo "<日志>"`。有 `[dup-xxxx]` 或同名作品组时，建议用户运行 `/dedupe-images`。
+
+## 汇聚步骤
+
+把平铺库中符合条件的作品移到作者库：作者库已有该作者的，1 部也移；没有的，各平铺库合计满 3 部才新建作者目录。选集和没有作者标签的作品留在原处。移动后不区分黑白与彩色，也不加标记。
+
+1. **生成计划**：整理步骤执行完后运行（不改动文件）。脚本不认识约定的库名，每次都要写明。
+
+   ```sh
+   python3 <脚本> gather "<父目录>" --from Comic-BW --from Comic-Color --to Comic-byAuthor --aliases "<临时目录>/authors.json" --out "<临时目录>/gather.json"
+   ```
+
+2. **处理 `author_variants`**：每组是署名相同、写法不同的作者，脚本不会合计。按[别名](#别名)规则判断，确认是同一人的列为新增别名，写进 `<临时目录>/authors.json` 后重新生成计划。
+3. **请用户确认**：列出新建的作者目录及数量、移入已有作者的作品、新增别名、拿不准的 `author_variants`、带 `[dup-xxxx]` 的重名作品与 `errors`，并给出完整计划的路径。用户不想移某位作者时，加 `--exclude "<作者>"`（可重复）重新生成。没有可移动的作品就说明并结束。
+4. **执行**：把确认后的别名表写回，再按整理步骤第 6 步的 `apply` 执行 `gather.json`，日志另存一份。
+5. **核对**：用相同参数再次 `gather`，应没有待执行的移动；新增过别名时，再对三个库各跑一次 `plan`，把因此产生的改名交给用户确认。报告移动数量、全部日志路径，并说明撤销要从最后一份日志往前逐份 `undo`。
 
 ## 判断规则
 
@@ -67,7 +93,6 @@ disable-model-invocation: true
 - 选集：用 `title` 把 `(Anthology)` 写成 `[Anthology]`。
 - `no_author` 中其余的保持无前缀。被 `...` 截断、只有数字、以 `.pdf` 等扩展名结尾的异常名称单独列给用户，不猜。
 - 嵌套不处理。子目录明显是独立刊物或作品时（如整套杂志）告诉用户，由用户自己移动。
-- `frequent_authors` 与 `in_author_library` 只转述，由用户决定是否移到作者库。
 
 ### 语言
 

@@ -2,6 +2,7 @@
 """为漫画库生成整理计划，执行并撤销目录移动。
 
 布局由 --layout 指定：author 为“作者/作品”两层，flat 为总目录下直接是作品。
+gather 合并统计多个平铺库，生成把作品归入作者库的计划。
 规则与取舍见 dotagents 仓库的 docs/skills/organize-comics/design.md。
 """
 
@@ -15,13 +16,14 @@ import sys
 import unicodedata
 import uuid
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 VERSION = 1
-# 平铺布局中同一作者达到该数量时，提示可移到作者库。
+# 多个平铺库中同一作者合计达到该数量时，可新建书架。
 FREQUENT_WORKS = 3
+ANTHOLOGY = "Anthology"
 BRACKETS = {"[": "]", "(": ")", "（": "）", "【": "】"}
 WBEST = re.compile(r"\[wbest\]", re.IGNORECASE)
 DUP = re.compile(r"\[dup-([0-9a-f]{4})\]", re.IGNORECASE)
@@ -711,12 +713,10 @@ def signature(author: str) -> str:
     return alias_key(group[1] if group else author)
 
 
-def scan_flat(root: Path, aliases: dict[str, Any], library: Path | None) -> dict[str, Any]:
+def scan_flat(root: Path, aliases: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {
         "authors": {},
         "author_variants": [],
-        "frequent_authors": {},
-        "in_author_library": {},
         "no_author": [],
         "nested": {},
         "language_unknown": [],
@@ -737,22 +737,7 @@ def scan_flat(root: Path, aliases: dict[str, Any], library: Path | None) -> dict
     people: dict[str, list[str]] = defaultdict(list)
     for author in sorted(authors):
         people[signature(author)].append(author)
-    shelves: dict[str, str] = {}
-    for directory in visible_dirs(library) if library else []:
-        if not COLLECTION.search(directory.name):
-            base = author_parts(directory.name)[0]
-            for key in (signature(base), alias_key(base)):
-                shelves[key] = directory.name
-    for key, names in people.items():
-        total = sum(authors[name] for name in names)
-        if len(names) > 1:
-            result["author_variants"].append(names)
-        if total >= FREQUENT_WORKS:
-            result["frequent_authors"][names[0]] = total
-        for name in names:
-            shelf = shelves.get(alias_key(name)) or shelves.get(key)
-            if shelf:
-                result["in_author_library"][name] = shelf
+    result["author_variants"] = [names for names in people.values() if len(names) > 1]
     result["authors"] = dict(sorted(authors.items()))
     result["similar_titles"] = [paths for paths in titles.values() if len(paths) > 1]
     return result
@@ -819,6 +804,131 @@ def build_flat_plan(
         "remove_empty": [],
         "no_author": no_author,
         "language_unknown": unknown,
+        "errors": errors,
+    }
+
+
+def build_gather_plan(
+    root: Path, sources: list[str], destination: str, aliases: dict[str, Any], exclude: list[str]
+) -> dict[str, Any]:
+    libraries: list[Path] = []
+    for raw in (*sources, destination):
+        library = root / author_component(raw)
+        if library.is_symlink() or not library.is_dir():
+            raise ValueError(f"漫画库须是真实目录：{raw}")
+        if any(library.samefile(other) for other in libraries):
+            raise ValueError(f"漫画库须互不相同：{raw}")
+        libraries.append(library)
+    target = libraries[-1]
+
+    def author_key(author: str) -> str:
+        return alias_key(canonical_author(author, aliases))
+
+    groups: dict[str, list[tuple[Work, WorkName]]] = defaultdict(list)
+    source_authors: set[str] = set()
+    for library in sorted(libraries[:-1]):
+        for path in flat_works(library):
+            name, author = flat_name(path.name, aliases)
+            if author is not None:
+                groups[alias_key(author)].append((Work(path, path, author), name))
+                source_authors.add(author)
+
+    excluded = {alias_key(ANTHOLOGY), author_key(ANTHOLOGY)}
+    for author in exclude:
+        key = author_key(author)
+        if key not in groups:
+            raise ValueError(f"排除的作者未出现在来源库：{author}")
+        excluded.add(key)
+
+    shelves: dict[str, Path] = {}
+    shelf_authors: set[str] = set()
+    for shelf in flat_works(target):
+        author = canonical_author(author_parts(shelf.name)[0], aliases)
+        key = alias_key(author)
+        if key in shelves:
+            raise ValueError(
+                f"同一作者有多个书架，请先整理作者库：{shelves[key].name}、{shelf.name}"
+            )
+        shelves[key] = shelf
+        shelf_authors.add(author)
+
+    people: dict[str, set[str]] = defaultdict(set)
+    active_signatures = {
+        signature(author) for author in source_authors if alias_key(author) not in excluded
+    }
+    for author in source_authors | shelf_authors:
+        people[signature(author)].add(author)
+
+    new_authors, existing_authors = {}, {}
+    moves: dict[Path, Path] = {}
+    errors: list[dict[str, str]] = []
+    occupied_shelves = {name_key(path.name) for path in entries(target)}
+    for key, group in sorted(groups.items()):
+        shelf = shelves.get(key)
+        if key in excluded or (shelf is None and len(group) < FREQUENT_WORKS):
+            continue
+        counts = existing_authors if shelf else new_authors
+        if shelf is None:
+            author = group[0][0].author
+            try:
+                author_component(author)
+                if len(author.encode()) > 255 or COLLECTION.search(author):
+                    raise ValueError(f"无效的作者目录名：{author}")
+                if name_key(author) in occupied_shelves:
+                    raise ValueError(f"作者目标已被占用：{author}")
+            except ValueError as exc:
+                errors.extend(
+                    {"path": str(work.source.relative_to(root)), "reason": str(exc)}
+                    for work, _ in group
+                )
+                continue
+            shelf = target / author
+            reserved = set()
+        else:
+            reserved = {name_key(path.name) for path in entries(shelf)}
+
+        author = author_parts(shelf.name)[0]
+        canonical = canonical_author(author, aliases)
+        known = aliases_for(canonical, aliases) | {work.author for work, _ in group}
+        named = []
+        for work, flat in group:
+            name = work_name(flat.base, author, known)
+            named.append((work, replace(name, dup=flat.dup)))
+        while True:
+            assigned = assign_names(named, shelf, set(reserved), root)
+            rejected = {
+                work.source: "作品名超过 255 字节"
+                if len(name.encode()) > 255
+                else "整理后的名称不可用"
+                for work, name in assigned
+                if len(name.encode()) > 255 or not name or name.startswith((".", " "))
+            }
+            if not rejected:
+                break
+            errors.extend(
+                {"path": str(path.relative_to(root)), "reason": reason}
+                for path, reason in sorted(rejected.items())
+            )
+            named = [(work, name) for work, name in named if work.source not in rejected]
+        if assigned:
+            counts[shelf.name] = len(assigned)
+            moves.update((work.source, shelf / name) for work, name in assigned)
+
+    return {
+        "version": VERSION,
+        "root": str(root),
+        "moves": [
+            {"src": str(source.relative_to(root)), "dest": str(dest.relative_to(root))}
+            for source, dest in sorted(moves.items())
+        ],
+        "remove_empty": [],
+        "new_authors": new_authors,
+        "existing_authors": existing_authors,
+        "author_variants": sorted(
+            sorted(names)
+            for key, names in people.items()
+            if len(names) > 1 and key in active_signatures
+        ),
         "errors": errors,
     }
 
@@ -1077,11 +1187,18 @@ def main(argv: list[str] | None = None) -> int:
         reader.add_argument("root", type=Path, help="漫画库总目录")
         reader.add_argument("--layout", choices=("author", "flat"), required=True, help="目录布局")
         reader.add_argument("--aliases", type=Path, help="别名表 JSON")
-        if command == "scan":
-            reader.add_argument("--author-library", type=Path, help="平铺布局用来对照的作者库")
         if command == "plan":
             reader.add_argument("--out", type=Path, required=True, help="计划输出路径")
             reader.add_argument("--decisions", type=Path, help="决策 JSON")
+    gather = commands.add_parser("gather", help="生成将平铺作品归入作者库的计划")
+    gather.add_argument("root", type=Path, help="各库的共同父目录")
+    gather.add_argument(
+        "--from", dest="sources", action="append", required=True, help="来源平铺库名"
+    )
+    gather.add_argument("--to", required=True, help="目标作者库名")
+    gather.add_argument("--out", type=Path, required=True, help="计划输出路径")
+    gather.add_argument("--exclude", action="append", default=[], help="排除的作者")
+    gather.add_argument("--aliases", type=Path, help="别名表 JSON")
     apply = commands.add_parser("apply", help="校验并执行计划")
     apply.add_argument("plan", type=Path, help="计划 JSON")
     apply.add_argument("--log", type=Path, required=True, help="新建的日志路径")
@@ -1098,21 +1215,27 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"总目录不可用：{root}")
         aliases = load_aliases(args.aliases)
         if args.command == "scan":
-            library = args.author_library
-            if library and (args.layout != "flat" or not library.is_dir()):
-                raise ValueError("--author-library 须是目录，且只用于平铺布局")
-            data = (
-                scan_flat(root, aliases, library) if args.layout == "flat" else scan(root, aliases)
-            )
+            data = scan_flat(root, aliases) if args.layout == "flat" else scan(root, aliases)
             print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
-            decisions = read_object(args.decisions) if args.decisions else {}
-            build = build_flat_plan if args.layout == "flat" else build_plan
-            plan = build(root, aliases, decisions)
+            if args.command == "gather":
+                plan = build_gather_plan(root, args.sources, args.to, aliases, args.exclude)
+            else:
+                decisions = read_object(args.decisions) if args.decisions else {}
+                build = build_flat_plan if args.layout == "flat" else build_plan
+                plan = build(root, aliases, decisions)
             write_json(args.out, plan)
             for move in plan["moves"]:
                 print(f"{move['src']} → {move['dest']}")
-            for field in ("foreign", "no_author", "language_unknown", "errors"):
+            for field in (
+                "foreign",
+                "no_author",
+                "language_unknown",
+                "new_authors",
+                "existing_authors",
+                "author_variants",
+                "errors",
+            ):
                 if field not in plan:
                     continue
                 print(f"{field} = {json.dumps(plan[field], ensure_ascii=False)}")

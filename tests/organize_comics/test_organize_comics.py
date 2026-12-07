@@ -251,16 +251,114 @@ def test_flat_cleans_converted_pdf_names(name: str, expected: str) -> None:
 
 
 def test_flat_scan_reports_author_hints(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    root, library = tmp_path / "平铺库", tmp_path / "作者库"
+    root = tmp_path / "平铺库"
     for name in ("[作者乙] 一", "[社团 (作者乙)] 二", "[作者乙] 三", "[作者丁] 四", "五"):
         write(root / name / "图.jpg", name)
-    write(library / "作者丁 [wbest]/[作者丁] 六/图.jpg", "六")
     aliases = tmp_path / "aliases.json"
     write(aliases, "{}")
     args = ["scan", str(root), "--layout", "flat", "--aliases", str(aliases)]
-    assert comics.main([*args, "--author-library", str(library)]) == 0
+    assert comics.main(args) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["author_variants"] == [["作者乙", "社团 (作者乙)"]]
-    assert list(data["frequent_authors"].values()) == [3]
-    assert data["in_author_library"] == {"作者丁": "作者丁 [wbest]"}
+    assert data["authors"] == {"作者乙": 2, "作者丁": 1, "社团 (作者乙)": 1}
     assert data["no_author"] == ["五"]
+
+
+def test_gather_apply_and_undo(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = tmp_path / "漫画库"
+    gathered = (
+        "黑白/[作者甲] 一/图.jpg",
+        "黑白/[作者别名] 二/图.jpg",
+        "全彩/[作者甲] 三/图.jpg",
+        "全彩/[作者丁别名] 四 [中文] [dup-abcd]/图.jpg",
+    )
+    retained = (
+        "黑白/[作者乙] 五/图.jpg",
+        "全彩/[作者乙] 六/图.jpg",
+        "全彩/[社团 (作者乙)] 七/图.jpg",
+        "黑白/无作者/图.jpg",
+        "黑白/[Anthology] 八/图.jpg",
+        "全彩/[Anthology] 九/图.jpg",
+        "全彩/[Anthology] 十/图.jpg",
+        "未指定/[作者甲] 十一/图.jpg",
+        "作者库/作者丁 [wbest]/[作者丁] 四 [ZH]/图.jpg",
+    )
+    for path in (*gathered, *retained):
+        write(root / path, path)
+
+    aliases = tmp_path / "aliases.json"
+    write(aliases, json.dumps({"作者甲": ["作者别名"], "作者丁规范名": ["作者丁", "作者丁别名"]}))
+    output = tmp_path / "gather.json"
+    args = [
+        "gather",
+        str(root),
+        "--from",
+        "黑白",
+        "--from",
+        "全彩",
+        "--to",
+        "作者库",
+        "--aliases",
+        str(aliases),
+        "--out",
+        str(output),
+    ]
+    original = snapshot(root)
+
+    assert comics.main([*args, "--exclude", "作者别名"]) == 0
+    excluded = json.loads(output.read_text(encoding="utf-8"))
+    assert not excluded["new_authors"]
+    assert excluded["existing_authors"] == {"作者丁 [wbest]": 1}
+    capsys.readouterr()
+
+    assert comics.main(args) == 0
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert data["root"] == str(root.resolve())
+    assert data["remove_empty"] == data["errors"] == []
+    assert data["new_authors"] == {"作者甲": 3}
+    assert data["existing_authors"] == {"作者丁 [wbest]": 1}
+    assert data["author_variants"] == [["作者乙", "社团 (作者乙)"]]
+    expected = {
+        "黑白/[作者甲] 一": "作者库/作者甲/[作者甲] 一",
+        "黑白/[作者别名] 二": "作者库/作者甲/[作者甲] 二",
+        "全彩/[作者甲] 三": "作者库/作者甲/[作者甲] 三",
+        "全彩/[作者丁别名] 四 [中文] [dup-abcd]": "作者库/作者丁 [wbest]/[作者丁] 四 [ZH] [dup-abcd]",
+    }
+    assert {move["src"]: move["dest"] for move in data["moves"]} == expected
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:4] == [f"{move['src']} → {move['dest']}" for move in data["moves"]]
+    assert [line.split(" = ")[0] for line in lines[4:]] == [
+        "new_authors",
+        "existing_authors",
+        "author_variants",
+        "errors",
+    ]
+    assert snapshot(root) == original
+
+    log = tmp_path / "log.json"
+    assert comics.main(["apply", str(output), "--log", str(log)]) == 0
+    for source, destination in expected.items():
+        assert not (root / source).exists()
+        assert (root / destination / "图.jpg").read_text(encoding="utf-8") == f"{source}/图.jpg"
+    for path in retained:
+        assert (root / path).read_text(encoding="utf-8") == path
+    assert comics.main(args) == 0
+    assert not json.loads(output.read_text(encoding="utf-8"))["moves"]
+    assert (
+        comics.main(
+            [
+                "plan",
+                str(root / "作者库"),
+                "--layout",
+                "author",
+                "--aliases",
+                str(aliases),
+                "--out",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert not json.loads(output.read_text(encoding="utf-8"))["moves"]
+    assert comics.main(["undo", str(log)]) == 0
+    assert snapshot(root) == original
