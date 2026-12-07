@@ -16,7 +16,8 @@ import sys
 import unicodedata
 import uuid
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ PDF_DIR = re.compile(r"\d{2,3}(?!\d)\s*(.*\S)\s*\.pdf", re.IGNORECASE)
 NUMBERED_PDF = re.compile(r"(.*\(\d\))\.pdf", re.IGNORECASE)
 # 用户复制时为避开重名随手加的 x，以及图片宽度。
 NOISE = re.compile(r"(?:\s+x{1,3}|\s*-1280x)+$")
+CIRCLE_SIGNATURE = re.compile(r"(.+?)\s*[（(]([^()（）]+)[）)]")
 COLLECTION = re.compile(r"\[collection\]$", re.IGNORECASE)
 LANGUAGES = {
     "ZH": "Chinese|CN|ZH|中国翻訳|中国翻译|中國翻譯|中国語|中文|中文版|汉化|漢化",
@@ -47,7 +49,6 @@ LANGUAGE_TAGS = {
     tag.casefold(): language for language, tags in LANGUAGES.items() for tag in tags.split("|")
 }
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".tif", ".tiff"}
-ARCHIVES = {".zip", ".rar", ".7z", ".cbz", ".cbr", ".cb7"}
 
 
 def nfc(value: str) -> str:
@@ -121,11 +122,6 @@ def language_parts(value: str, override: str | None = None) -> tuple[str, str | 
     return remove_spans(value, removals).strip(), target
 
 
-def normalize_language(value: str, override: str | None = None) -> str:
-    base, language = language_parts(value, override)
-    return f"{base} [{language}]".strip() if language else base
-
-
 def author_parts(value: str) -> tuple[str, bool]:
     return WBEST.sub("", value).strip(), bool(WBEST.search(value))
 
@@ -158,23 +154,16 @@ def prefix_title(
         if alias_key(label) in keys:
             return f"[{author}] {value[:left]}{value[right:]}", False
     for left, right, label in labels:
-        group = re.fullmatch(r"(.+?)\s*[（(]([^()（）]+)[）)]", label)
+        group = CIRCLE_SIGNATURE.fullmatch(label)
         if group and alias_key(group[1]) in keys:
-            signature = "" if alias_key(group[2]) in keys else f"[{group[2].strip()}]"
-            return f"[{author}] {value[:left]}{signature}{value[right:]}", False
+            credit = "" if alias_key(group[2]) in keys else f"[{group[2].strip()}]"
+            return f"[{author}] {value[:left]}{credit}{value[right:]}", False
     for _, _, label in labels:
         if any(alias_key(part) in keys for part in re.split(r"[()（）、,，&]", label)):
             return f"[{author}] {value}", False
 
-    start = 0
-    for left, right in spans:
-        if value[start:left].strip():
-            break
-        if value[left] in "[【":
-            if not force:
-                return value, True
-            break
-        start = right
+    if not force and leading_tag(value):
+        return value, True
     return f"[{author}] {value}", False
 
 
@@ -201,11 +190,17 @@ def work_name(
     value, wbest = author_parts(DUP.sub("", value))
     value, language = language_parts(value, lang)
     value, foreign = prefix_title(value.strip(), author, aliases, prefix)
-    name = clean_title(value)
+    return finish_work_name(value, dup, wbest, foreign, language)
+
+
+def finish_work_name(
+    value: str, dup: re.Match[str] | None, wbest: bool, foreign: bool, language: str | None
+) -> WorkName:
+    parts = [clean_title(value)]
     for suffix in ("wbest" if wbest else None, language):
         if suffix:
-            name += f" [{suffix}]"
-    return WorkName(name, dup[1].lower() if dup else None, foreign, language)
+            parts.append(f"[{suffix}]")
+    return WorkName(" ".join(parts).strip(), dup[1].lower() if dup else None, foreign, language)
 
 
 def read_object(path: Path) -> dict[str, Any]:
@@ -334,7 +329,7 @@ def validate_decisions(decisions: dict[str, Any]) -> tuple[dict, dict, dict]:
     # 部分文件系统驱动返回分解形式的文件名，决策里的路径统一按 NFC 匹配。
     return (
         {nfc(source): nfc(dest) for source, dest in authors.items()},
-        {nfc(path): choice for path, choice in nested.items()},
+        {nfc(path): dict(choice) for path, choice in nested.items()},
         {nfc(path): choice for path, choice in works.items()},
     )
 
@@ -350,36 +345,63 @@ def duplicate_name(base: str, source: str, used: set[str]) -> str:
         salt += ":"
 
 
-def assign_names(
-    group: list[tuple[Work, WorkName]], destination: Path, used: set[str], root: Path
-) -> list[tuple[Work, str]]:
-    def rank(item: tuple[Work, WorkName]) -> tuple[bool, bool, Path]:
-        work, name = item
-        source, target = str(work.source), str(destination / name.base)
-        return name_key(source) != name_key(target), nfc(source) != nfc(target), work.source
+type NameCandidate = tuple[Path, str, str | None]
 
-    result = []
+
+def assign_names(
+    group: list[NameCandidate], destination: Path, used: set[str], root: Path
+) -> dict[Path, Path]:
+    def rank(item: NameCandidate) -> tuple[bool, bool, Path]:
+        source, base, _ = item
+        target = destination / base
+        return (
+            name_key(str(source)) != name_key(str(target)),
+            nfc(str(source)) != nfc(str(target)),
+            source,
+        )
+
+    result = {}
     duplicates = []
-    for work, name in sorted(group, key=rank):
-        key = name_key(name.base)
+    for source, base, dup in sorted(group, key=rank):
+        key = name_key(base)
         if key in used:
-            duplicates.append((work, name))
+            duplicates.append((source, base, dup))
         else:
             used.add(key)
-            result.append((work, name.base))
+            result[source] = destination / base
 
     pending = []
-    for work, name in duplicates:
-        previous = f"{name.base} [dup-{name.dup}]"
-        if name.dup and name_key(previous) not in used:
+    for source, base, dup in duplicates:
+        previous = f"{base} [dup-{dup}]"
+        if dup and name_key(previous) not in used:
             used.add(name_key(previous))
-            result.append((work, previous))
+            result[source] = destination / previous
         else:
-            pending.append((work, name))
-    for work, name in pending:
-        candidate = duplicate_name(name.base, str(work.source.relative_to(root)), used)
+            pending.append((source, base))
+    for source, base in pending:
+        candidate = duplicate_name(base, str(source.relative_to(root)), used)
         used.add(name_key(candidate))
-        result.append((work, candidate))
+        result[source] = destination / candidate
+    return result
+
+
+def serialize_moves(root: Path, moves: dict[Path, Path]) -> list[dict[str, str]]:
+    """去掉原地不动的项；有任何目标名为空、隐藏或超长，就拒绝整份计划。"""
+    result = []
+    invalid = []
+    for source, target in sorted(moves.items()):
+        src = source.relative_to(root)
+        dest = target.relative_to(root)
+        if nfc(str(src)) == nfc(str(dest)):
+            continue
+        if not dest.parts or any(
+            part.startswith(".") or len(part.encode()) > 255 for part in dest.parts
+        ):
+            invalid.append(str(src))
+        else:
+            result.append({"src": str(src), "dest": str(dest)})
+    if invalid:
+        raise ValueError(f"目标名称不可用，请缩短或修正名称：{invalid}")
     return result
 
 
@@ -388,13 +410,19 @@ def build_plan(root: Path, aliases: dict[str, Any], decisions: dict[str, Any]) -
     authors = {path.name: path for path in visible_dirs(root)}
     collections = {name for name in authors if COLLECTION.search(name)}
     ordinary = authors.keys() - collections
-    unknown_authors = renames.keys() - {nfc(name) for name in ordinary}
+    disk_names = {nfc(name): name for name in sorted(ordinary)}
+    unknown_authors = renames.keys() - disk_names.keys()
     if unknown_authors:
         raise ValueError(f"作者决策不可用：{sorted(unknown_authors)}")
 
+    for choice in nested.values():
+        if "author" in choice:
+            author = nfc(choice["author"])
+            choice["author"] = disk_names.get(author, author)
+
     def identity(value: str) -> tuple[str, bool]:
         base, marked = author_parts(value)
-        if not base or COLLECTION.search(base) or len(value.encode()) > 255:
+        if not base or COLLECTION.search(base):
             raise ValueError(f"无效的作者目标：{value}")
         author_component(base)
         return author_name(base), marked
@@ -486,7 +514,7 @@ def build_plan(root: Path, aliases: dict[str, Any], decisions: dict[str, Any]) -
 
     moves = dict(collection_moves)
     reserved: dict[Path, set[str]] = defaultdict(set)
-    work_groups: dict[Path, list[tuple[Work, WorkName]]] = defaultdict(list)
+    work_groups: dict[Path, list[NameCandidate]] = defaultdict(list)
     foreign: list[str] = []
     unknown: list[str] = []
     for name in sorted(ordinary):
@@ -514,69 +542,33 @@ def build_plan(root: Path, aliases: dict[str, Any], decisions: dict[str, Any]) -
             raise ValueError(f"作品的目标作者不可用：{path} → {target.name}")
         author = author_parts(target.name)[0]
         old_author = author_parts(original)[0]
-        known = aliases_for(author, aliases) | aliases_for(old_author, aliases)
+        known = aliases_for(author, aliases)
         if work.author == original:
-            known.add(old_author)
+            known |= aliases_for(old_author, aliases) | {old_author}
         name = work_name(work.title.name, author, known, **choices.get(nfc(path), {}))
         if name.foreign:
             foreign.append(path)
         if not name.language:
             unknown.append(path)
-        work_groups[target].append((work, name))
+        work_groups[target].append((work.source, name.base, name.dup))
 
-    retained: set[Path] = set()
-    while True:
-        assignments = [
-            (target, work, name)
-            for target, group in work_groups.items()
-            for work, name in assign_names(group, target, set(reserved[target]), root)
-        ]
-        oversized = [(work, name) for _, work, name in assignments if len(name.encode()) > 255]
-        if not oversized:
-            break
-        skipped = {work.source for work, _ in oversized}
-        for work, _ in oversized:
-            retained.add(work.title)
-            errors.append(
-                {"path": str(work.title.relative_to(root)), "reason": "作品名超过 255 字节"}
-            )
-            for target in work_groups:
-                if name_key(str(work.title.parent)) == name_key(str(target)):
-                    reserved[target].add(name_key(work.title.name))
-        for target, group in work_groups.items():
-            work_groups[target] = [
-                (work, name) for work, name in group if work.source not in skipped
-            ]
-
-    # 遇到超长作品时，保留该作品原路径。若作者只改大小写，也保留作者目录的原拼写。
-    retained_authors = {path.relative_to(root).parts[0] for path in retained}
-    original_spelling = {
-        destination(name): authors[name]
-        for name in retained_authors
-        if name_key(name) == name_key(destination(name).name)
-    }
-    for source, dest in list(moves.items()):
-        if dest.parent in original_spelling:
-            target = original_spelling[dest.parent] / dest.name
-            if nfc(str(source)) == nfc(str(target)):
-                del moves[source]
-            else:
-                moves[source] = target
-    for target, work, name in assignments:
-        dest = original_spelling.get(target, target) / name
-        if nfc(str(work.source)) != nfc(str(dest)):
-            moves[work.source] = dest
+    for target, group in work_groups.items():
+        moves.update(
+            (source, dest)
+            for source, dest in assign_names(group, target, reserved[target], root).items()
+            if nfc(str(source)) != nfc(str(dest))
+        )
 
     renamed = {
         authors[name]: destination(name)
         for name in sorted(ordinary - blocked)
-        if nfc(name) != nfc(destination(name).name) and destination(name) not in original_spelling
+        if nfc(name) != nfc(destination(name).name)
     }
     occupied = (set(authors.values()) - renamed.keys()) | {
         dest if dest.parent == root else dest.parent for dest in moves.values()
     }
     for source, target in renamed.items():
-        if not entries(source) and target not in occupied:
+        if not shell_contents(source) and target not in occupied:
             moves[source] = target
             occupied.add(target)
         else:
@@ -584,7 +576,7 @@ def build_plan(root: Path, aliases: dict[str, Any], decisions: dict[str, Any]) -
 
     removals: set[Path] = set()
     for shell in sorted(shells, key=lambda path: (-len(path.parts), path)):
-        if shell.relative_to(root).parts[0] in blocked or shell in retained:
+        if shell.relative_to(root).parts[0] in blocked:
             continue
         if all(child in moves or child in removals for child in shell_contents(shell)):
             removals.add(shell)
@@ -592,10 +584,7 @@ def build_plan(root: Path, aliases: dict[str, Any], decisions: dict[str, Any]) -
     return {
         "version": VERSION,
         "root": str(root),
-        "moves": [
-            {"src": str(src.relative_to(root)), "dest": str(dest.relative_to(root))}
-            for src, dest in sorted(moves.items())
-        ],
+        "moves": serialize_moves(root, moves),
         "remove_empty": [str(path.relative_to(root)) for path in sorted(removals)],
         "foreign": sorted(foreign),
         "language_unknown": sorted(unknown),
@@ -608,10 +597,10 @@ def inspect_work(
     root: Path,
     language: str | None,
     result: dict[str, Any],
-    labels: Counter[str],
+    spans: list[tuple[int, int]],
     titles: dict[str, list[str]],
 ) -> None:
-    """收集两种布局共用的材料：语言线索、标签、同名标题、压缩包和嵌套。"""
+    """收集两种布局共用的材料：语言线索、同名标题和嵌套。"""
     path = str(work.relative_to(root))
     if not language:
         key = (
@@ -620,16 +609,10 @@ def inspect_work(
             else "language_unknown"
         )
         result[key].append(path)
-    spans = top_spans(work.name)
-    labels.update(work.name[left:right] for left, right in spans if work.name[left] in "[【")
     title = name_key(" ".join(remove_spans(work.name, spans).split()))
     if title:
         titles[title].append(path)
-    children = visible_dirs(work)
-    files = [child for child in entries(work) if visible(child) and child.is_file()]
-    if files and not children and all(file.suffix.lower() in ARCHIVES for file in files):
-        result["archives_only"].append(path)
-    pending = [work] if children else []
+    pending = [work]
     while pending:
         parent = pending.pop()
         subdirs = visible_dirs(parent)
@@ -651,12 +634,9 @@ def scan(root: Path, aliases: dict[str, Any]) -> dict[str, Any]:
         "foreign": [],
         "language_unknown": [],
         "translation_clues": [],
-        "archives_only": [],
         "similar_titles": [],
     }
-    for directory in visible_dirs(root):
-        if COLLECTION.search(directory.name):
-            continue
+    for directory in ordinary_dirs(root):
         author = author_parts(directory.name)[0]
         known = aliases_for(author, aliases)
         labels: Counter[str] = Counter()
@@ -665,7 +645,11 @@ def scan(root: Path, aliases: dict[str, Any]) -> dict[str, Any]:
             name = work_name(work.name, author, known)
             if name.foreign:
                 result["foreign"].append(str(work.relative_to(root)))
-            inspect_work(work, root, name.language, result, labels, titles)
+            spans = top_spans(work.name)
+            labels.update(
+                work.name[left:right] for left, right in spans if work.name[left] in "[【"
+            )
+            inspect_work(work, root, name.language, result, spans, titles)
         result["authors"][directory.name] = dict(labels)
         result["similar_titles"].extend(paths for paths in titles.values() if len(paths) > 1)
     return result
@@ -687,7 +671,7 @@ def canonical_author(tag: str, aliases: dict[str, Any]) -> str:
     key = alias_key(tag)
     for name, others in aliases.items():
         if key in {alias_key(other) for other in (name, *others)}:
-            return nfc(name)
+            return author_name(nfc(name))
     return author_name(tag)
 
 
@@ -699,7 +683,8 @@ def flat_name(
     dup = DUP.search(value)
     wbest = bool(WBEST.search(value) or (title and WBEST.search(title)))
     value = author_parts(DUP.sub("", nfc(title) if title else value))[0]
-    if converted := PDF_DIR.fullmatch(value) or NUMBERED_PDF.fullmatch(value):
+    cleaned = clean_title(value)
+    if converted := PDF_DIR.fullmatch(cleaned) or NUMBERED_PDF.fullmatch(cleaned):
         value = converted[1]
     value, language = language_parts(value, lang)
     author = None
@@ -707,21 +692,24 @@ def flat_name(
     if span and (tag := " ".join(value[span[0] + 1 : span[1] - 1].split())):
         author = canonical_author(tag, aliases)
         value = f"[{author}] {value[: span[0]]}{value[span[1] :]}"
-    name = clean_title(value)
-    for suffix in ("wbest" if wbest else None, language):
-        if suffix:
-            name += f" [{suffix}]"
-    return WorkName(name.strip(), dup[1].lower() if dup else None, author is None, language), author
+    return finish_work_name(value, dup, wbest, author is None, language), author
 
 
-def flat_works(root: Path) -> list[Path]:
+def ordinary_dirs(root: Path) -> list[Path]:
     return [path for path in visible_dirs(root) if not COLLECTION.search(path.name)]
 
 
 def signature(author: str) -> str:
     """`社团 (作者)` 取作者，用于发现同一作者的不同写法。"""
-    group = re.fullmatch(r".+?\s*[（(]([^()（）]+)[）)]", author)
-    return alias_key(group[1] if group else author)
+    group = CIRCLE_SIGNATURE.fullmatch(author)
+    return alias_key(group[2] if group else author)
+
+
+def author_variants(authors: Iterable[str]) -> list[list[str]]:
+    people: dict[str, list[str]] = defaultdict(list)
+    for author in sorted(authors):
+        people[signature(author)].append(author)
+    return [names for names in people.values() if len(names) > 1]
 
 
 def scan_flat(root: Path, aliases: dict[str, Any]) -> dict[str, Any]:
@@ -732,23 +720,18 @@ def scan_flat(root: Path, aliases: dict[str, Any]) -> dict[str, Any]:
         "nested": {},
         "language_unknown": [],
         "translation_clues": [],
-        "archives_only": [],
         "similar_titles": [],
     }
     authors: Counter[str] = Counter()
-    labels: Counter[str] = Counter()
     titles: dict[str, list[str]] = defaultdict(list)
-    for work in flat_works(root):
+    for work in ordinary_dirs(root):
         name, author = flat_name(work.name, aliases)
         if author is None:
             result["no_author"].append(work.name)
         else:
             authors[author] += 1
-        inspect_work(work, root, name.language, result, labels, titles)
-    people: dict[str, list[str]] = defaultdict(list)
-    for author in sorted(authors):
-        people[signature(author)].append(author)
-    result["author_variants"] = [names for names in people.values() if len(names) > 1]
+        inspect_work(work, root, name.language, result, top_spans(work.name), titles)
+    result["author_variants"] = author_variants(authors)
     result["authors"] = dict(sorted(authors.items()))
     result["similar_titles"] = [paths for paths in titles.values() if len(paths) > 1]
     return result
@@ -772,13 +755,14 @@ def build_flat_plan(
         if title:
             author_component(title)
         choices[nfc(path)] = choice
-    works = flat_works(root)
+    works = ordinary_dirs(root)
     missing = choices.keys() - {nfc(work.name) for work in works}
     if missing:
         raise ValueError(f"作品决策不可用：{sorted(missing)}")
 
-    reserved = {name_key(path.name) for path in entries(root) if path not in set(works)}
-    group: list[tuple[Work, WorkName]] = []
+    work_set = set(works)
+    reserved = {name_key(path.name) for path in entries(root) if path not in work_set}
+    group: list[NameCandidate] = []
     no_author, unknown = [], []
     for work in works:
         name, author = flat_name(work.name, aliases, **choices.get(nfc(work.name), {}))
@@ -786,36 +770,16 @@ def build_flat_plan(
             no_author.append(work.name)
         if not name.language:
             unknown.append(work.name)
-        group.append((Work(work, work, ""), name))
+        group.append((work, name.base, name.dup))
 
-    errors: list[dict[str, str]] = []
-    while True:
-        assigned = assign_names(group, root, set(reserved), root)
-        # 名称为空或以点开头会变成无效或隐藏目录，与超长一样保留原名。
-        rejected = {
-            work.source: "作品名超过 255 字节" if len(name.encode()) > 255 else "整理后的名称不可用"
-            for work, name in assigned
-            if len(name.encode()) > 255 or not name or name.startswith((".", " "))
-        }
-        if not rejected:
-            break
-        for source, reason in sorted(rejected.items()):
-            errors.append({"path": source.name, "reason": reason})
-            reserved.add(name_key(source.name))
-        group = [(work, name) for work, name in group if work.source not in rejected]
-
+    moves = assign_names(group, root, reserved, root)
     return {
         "version": VERSION,
         "root": str(root),
-        "moves": [
-            {"src": work.source.name, "dest": name}
-            for work, name in sorted(assigned, key=lambda item: item[0].source)
-            if nfc(work.source.name) != nfc(name)
-        ],
+        "moves": serialize_moves(root, moves),
         "remove_empty": [],
         "no_author": no_author,
         "language_unknown": unknown,
-        "errors": errors,
     }
 
 
@@ -843,13 +807,13 @@ def build_gather_plan(
     def author_key(author: str) -> str:
         return alias_key(canonical_author(author, aliases))
 
-    groups: dict[str, list[tuple[Work, WorkName]]] = defaultdict(list)
+    groups: dict[str, list[tuple[Path, str, str | None, str]]] = defaultdict(list)
     source_authors: set[str] = set()
     # 作者合集：子目录逐个归入该作者，不受数量门槛限制，移空后删除原目录。
     available = {
         nfc(str(path.relative_to(root))): path
         for library in libraries[:-1]
-        for path in flat_works(library)
+        for path in ordinary_dirs(library)
     }
     bundled: set[Path] = set()
     bundle_files: dict[str, list[Path]] = defaultdict(list)
@@ -870,20 +834,18 @@ def build_gather_plan(
         source_authors.add(author)
         for child in children:
             if child.is_dir():
-                groups[alias_key(author)].append(
-                    (Work(child, child, author), WorkName(nfc(child.name), None, False, None))
-                )
+                groups[alias_key(author)].append((child, nfc(child.name), None, author))
             else:
                 bundle_files[alias_key(author)].append(child)
     bundle_keys = set(groups)
 
     for library in sorted(libraries[:-1]):
-        for path in flat_works(library):
+        for path in ordinary_dirs(library):
             if path in bundled:
                 continue
             name, author = flat_name(path.name, aliases)
             if author is not None:
-                groups[alias_key(author)].append((Work(path, path, author), name))
+                groups[alias_key(author)].append((path, name.base, name.dup, author))
                 source_authors.add(author)
 
     excluded = {alias_key(ANTHOLOGY), author_key(ANTHOLOGY)}
@@ -897,7 +859,7 @@ def build_gather_plan(
 
     shelves: dict[str, Path] = {}
     shelf_authors: set[str] = set()
-    for shelf in flat_works(target) if target.is_dir() else []:
+    for shelf in ordinary_dirs(target) if target.is_dir() else []:
         author = canonical_author(author_parts(shelf.name)[0], aliases)
         key = alias_key(author)
         if key in shelves:
@@ -907,12 +869,12 @@ def build_gather_plan(
         shelves[key] = shelf
         shelf_authors.add(author)
 
-    people: dict[str, set[str]] = defaultdict(set)
-    active_signatures = {
-        signature(author) for author in source_authors if alias_key(author) not in excluded
-    }
-    for author in source_authors | shelf_authors:
-        people[signature(author)].add(author)
+    # 只差大小写或空白的写法已经合计，每位作者只留一种写法来比较。
+    distinct = {alias_key(author): author for author in sorted(source_authors | shelf_authors)}
+    active = {signature(author) for author in source_authors if alias_key(author) not in excluded}
+    variants = [
+        names for names in author_variants(distinct.values()) if signature(names[0]) in active
+    ]
 
     new_authors, existing_authors = {}, {}
     moves: dict[Path, Path] = {}
@@ -932,19 +894,11 @@ def build_gather_plan(
                 f"合集带 [wbest]，请先给作者目录 {shelf.name} 加上标记：{marked_bundles[key]}"
             )
         if shelf is None:
-            author = group[0][0].author + (" [wbest]" if key in marked_bundles else "")
-            try:
-                author_component(author)
-                if len(author.encode()) > 255 or COLLECTION.search(author):
-                    raise ValueError(f"无效的作者目录名：{author}")
-                if name_key(author) in occupied_shelves:
-                    raise ValueError(f"作者目标已被占用：{author}")
-            except ValueError as exc:
-                errors.extend(
-                    {"path": str(work.source.relative_to(root)), "reason": str(exc)}
-                    for work, _ in group
-                )
-                continue
+            _, _, _, author = group[0]
+            if key in marked_bundles:
+                author += " [wbest]"
+            if name_key(author) in occupied_shelves:
+                raise ValueError(f"作者目标已被占用：{author}")
             shelf = target / author
             reserved = set()
         else:
@@ -960,38 +914,18 @@ def build_gather_plan(
 
         author = author_parts(shelf.name)[0]
         canonical = canonical_author(author, aliases)
-        known = aliases_for(canonical, aliases) | {work.author for work, _ in group}
+        known = aliases_for(canonical, aliases) | {credit for _, _, _, credit in group}
         named = []
-        for work, flat in group:
-            name = work_name(flat.base, author, known)
-            named.append((work, replace(name, dup=flat.dup or name.dup)))
-        while True:
-            assigned = assign_names(named, shelf, set(reserved), root)
-            rejected = {
-                work.source: "作品名超过 255 字节"
-                if len(name.encode()) > 255
-                else "整理后的名称不可用"
-                for work, name in assigned
-                if len(name.encode()) > 255 or not name or name.startswith((".", " "))
-            }
-            if not rejected:
-                break
-            errors.extend(
-                {"path": str(path.relative_to(root)), "reason": reason}
-                for path, reason in sorted(rejected.items())
-            )
-            named = [(work, name) for work, name in named if work.source not in rejected]
-        if assigned:
-            counts[shelf.name] = len(assigned)
-            moves.update((work.source, shelf / name) for work, name in assigned)
+        for source, base, dup, _ in group:
+            name = work_name(base, author, known)
+            named.append((source, name.base, dup or name.dup))
+        counts[shelf.name] = len(named)
+        moves.update(assign_names(named, shelf, reserved, root))
 
     return {
         "version": VERSION,
         "root": str(root),
-        "moves": [
-            {"src": str(source.relative_to(root)), "dest": str(dest.relative_to(root))}
-            for source, dest in sorted(moves.items())
-        ],
+        "moves": serialize_moves(root, moves),
         "remove_empty": [
             str(path.relative_to(root))
             for path in sorted(bundled)
@@ -999,11 +933,7 @@ def build_gather_plan(
         ],
         "new_authors": new_authors,
         "existing_authors": existing_authors,
-        "author_variants": sorted(
-            sorted(names)
-            for key, names in people.items()
-            if len(names) > 1 and key in active_signatures
-        ),
+        "author_variants": variants,
         "errors": errors,
     }
 
@@ -1086,7 +1016,7 @@ def apply_plan(plan: dict[str, Any], log_path: Path) -> int:
         raise ValueError("待删目录不可用或含有计划外项目")
 
     # 逐层核对目标，允许计划即将移走的原目录和只改大小写的路径。
-    parents: dict[Path, Path | None] = {}
+    parents: set[Path] = set()
     for target in sorted(targets):
         parent = root
         fresh = False  # 父目录将新建；不区分大小写的卷上，它此刻可能仍指向待删的原目录
@@ -1112,9 +1042,7 @@ def apply_plan(plan: dict[str, Any], log_path: Path) -> int:
                     raise ValueError(f"目标父目录已被占用：{intended}")
                 parent = remaining[0]
             else:
-                if any(path.is_file() for path in matching if path not in sources):
-                    raise ValueError(f"目标父目录不可用：{intended}")
-                parents[intended] = matching[0] if len(matching) == 1 else None
+                parents.add(intended)
                 parent = intended
                 fresh = True
 
@@ -1141,13 +1069,7 @@ def apply_plan(plan: dict[str, Any], log_path: Path) -> int:
             }
             for path in sorted(removals)
         ],
-        "created": [
-            {
-                "path": str(path.relative_to(root)),
-                "original": file_id(original) if original else None,
-            }
-            for path, original in sorted(parents.items())
-        ],
+        "created": [{"path": str(path.relative_to(root))} for path in sorted(parents)],
     }
     log_path.parent.mkdir(parents=True, exist_ok=True)
     write_json(log_path, data, exclusive=True)
@@ -1173,6 +1095,15 @@ def apply_plan(plan: dict[str, Any], log_path: Path) -> int:
     return 0
 
 
+def spelled_exactly(path: Path, root: Path) -> bool:
+    """路径各级的大小写与磁盘一致；不区分大小写的卷上，路径存在不代表名称相同。"""
+    return all(
+        any(nfc(child.name) == nfc(part.name) for child in entries(part.parent))
+        for part in (path, *path.parents)
+        if root in part.parents
+    )
+
+
 def undo(data: dict[str, Any]) -> int:
     root = operation_root(data)
     stage = checked_path(root, data["stage"])
@@ -1184,22 +1115,22 @@ def undo(data: dict[str, Any]) -> int:
         if temp.parent != stage:
             raise ValueError("日志中的暂存项不可用")
         # 用文件系统标识区分名称互换，也能在不区分大小写的卷上识别原名。
-        for path in (temp, src, dest):
-            if not exists(path) or file_id(path) != raw["id"]:
-                continue
-            if path == src and any(
-                not any(nfc(child.name) == nfc(part.name) for child in entries(part.parent))
-                for part in (src, *src.parents)
-                if part != root and root in part.parents
-            ):
-                continue
-            if path != src:
-                restore.append((path, temp, src))
-            break
-        else:
+        found = [
+            path
+            for path in (temp, src, dest)
+            if exists(path) and file_id(path) == raw["id"] and spelled_exactly(path, root)
+        ]
+        if not found:
+            # 撤销更晚的日志会重建空壳目录，标识随之改变，只能按路径认定。
+            # 有暂存目录说明上次撤销中断，目录也可能停在暂存处或已回到原处。
+            candidates = (temp, dest, src) if exists(stage) else (dest,)
+            found = [path for path in candidates if path.is_dir() and spelled_exactly(path, root)]
+        if not found:
             raise ValueError(f"找不到要还原的项目：{src}")
+        if found[0] != src:
+            restore.append((found[0], temp, src))
 
-    created = [(checked_path(root, raw["path"]), raw["original"]) for raw in data["created"]]
+    created = [checked_path(root, raw["path"]) for raw in data["created"]]
     removed = [
         (
             checked_path(root, raw["path"]),
@@ -1216,8 +1147,8 @@ def undo(data: dict[str, Any]) -> int:
         for current, temp, _ in restore:
             if current != temp:
                 move_item(current, temp)
-        for path, original in sorted(created, key=lambda item: (-len(item[0].parts), item[0])):
-            if exists(path) and file_id(path) != original:
+        for path in sorted(created, key=lambda item: (-len(item.parts), item)):
+            if exists(path) and spelled_exactly(path, root):
                 path.rmdir()
         for path, mode, junk in sorted(removed):
             if not path.is_dir():
@@ -1251,6 +1182,8 @@ def load_aliases(path: Path | None) -> dict[str, Any]:
         for aliases in table.values()
     ):
         raise ValueError("别名表的值须为字符串列表")
+    for name in table:
+        author_component(name)
     return table
 
 
