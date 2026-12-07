@@ -393,6 +393,8 @@ def test_gather_bundles_into_new_library(tmp_path: Path) -> None:
         "欧美/作者甲 Collection/.DS_Store",
         "欧美/出版系列/第一期/图.jpg",
         "欧美/[作者乙] 三/图.jpg",
+        "欧美/作者丙 [wbest]/四/图.jpg",
+        "欧美/[作者丙] 五/图.jpg",
     ):
         write(root / path, path)
     original = snapshot(root)
@@ -401,10 +403,12 @@ def test_gather_bundles_into_new_library(tmp_path: Path) -> None:
     output = tmp_path / "gather.json"
     args = ["gather", str(root), "--from", "亚洲", "--from", "欧美", "--to", "作者库"]
     args += ["--aliases", str(aliases), "--out", str(output)]
-    assert comics.main([*args, "--bundle", "欧美/作者甲 Collection", "作者甲"]) == 0
+    bundles = ["--bundle", "欧美/作者甲 Collection", "作者甲"]
+    bundles += ["--bundle", "欧美/作者丙 [wbest]", "作者丙"]
+    assert comics.main([*args, *bundles]) == 0
     data = json.loads(output.read_text(encoding="utf-8"))
-    assert data["new_authors"] == {"作者甲": 3}
-    assert data["remove_empty"] == ["欧美/作者甲 Collection"]
+    assert data["new_authors"] == {"作者甲": 3, "作者丙 [wbest]": 2}
+    assert data["remove_empty"] == ["欧美/作者丙 [wbest]", "欧美/作者甲 Collection"]
     assert not data["errors"]
     assert snapshot(root) == original
 
@@ -416,6 +420,8 @@ def test_gather_bundles_into_new_library(tmp_path: Path) -> None:
     assert len(duplicates) == 1
     assert names - duplicates == {"[作者甲] 一", "[作者甲] 二", "封面.jpg"}
     assert (shelf / "[作者甲] 二/01/图.jpg").is_file()
+    marked = root / "作者库/作者丙 [wbest]"
+    assert {child.name for child in marked.iterdir()} == {"[作者丙] 四", "[作者丙] 五"}
     assert {child.name for child in (root / "欧美").iterdir()} == {"出版系列", "[作者乙] 三"}
     assert comics.main(args) == 0
     assert not json.loads(output.read_text(encoding="utf-8"))["moves"]

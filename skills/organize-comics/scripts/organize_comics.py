@@ -853,6 +853,7 @@ def build_gather_plan(
     }
     bundled: set[Path] = set()
     bundle_files: dict[str, list[Path]] = defaultdict(list)
+    marked_bundles: dict[str, str] = {}
     for raw, name in bundles:
         path = available.get(nfc(raw))
         if path is None or path in bundled:
@@ -862,9 +863,9 @@ def build_gather_plan(
             not visible(child) or not (child.is_dir() or child.is_file()) for child in children
         ):
             raise ValueError(f"合集没有子目录或含不可移动项：{raw}")
-        if WBEST.search(path.name) or WBEST.search(name):
-            raise ValueError(f"合集带 [wbest] 标记，请先由用户决定去留：{raw}")
-        author = canonical_author(author_component(nfc(name)), aliases)
+        author = canonical_author(author_component(author_parts(nfc(name))[0]), aliases)
+        if WBEST.search(path.name):
+            marked_bundles[alias_key(author)] = raw
         bundled.add(path)
         source_authors.add(author)
         for child in children:
@@ -926,8 +927,12 @@ def build_gather_plan(
         ):
             continue
         counts = existing_authors if shelf else new_authors
+        if shelf and key in marked_bundles and not WBEST.search(shelf.name):
+            raise ValueError(
+                f"合集带 [wbest]，请先给作者目录 {shelf.name} 加上标记：{marked_bundles[key]}"
+            )
         if shelf is None:
-            author = group[0][0].author
+            author = group[0][0].author + (" [wbest]" if key in marked_bundles else "")
             try:
                 author_component(author)
                 if len(author.encode()) > 255 or COLLECTION.search(author):
