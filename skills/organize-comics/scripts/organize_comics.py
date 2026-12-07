@@ -29,6 +29,10 @@ WBEST = re.compile(r"\[wbest\]", re.IGNORECASE)
 DUP = re.compile(r"\[dup-([0-9a-f]{4})\]", re.IGNORECASE)
 # 由 PDF 转成的图片目录：`01[作者] 标题.pdf`，序号与扩展名同时出现才清理。
 PDF_DIR = re.compile(r"\d{2,3}(?!\d)\s*(.*\S)\s*\.pdf", re.IGNORECASE)
+# `标题 (1).pdf` 只去掉扩展名：括号里的数字可能是卷号。
+NUMBERED_PDF = re.compile(r"(.*\(\d\))\.pdf", re.IGNORECASE)
+# 用户复制时为避开重名随手加的 x，以及图片宽度。
+NOISE = re.compile(r"(?:\s+x{1,3}|\s*-1280x)+$")
 COLLECTION = re.compile(r"\[collection\]$", re.IGNORECASE)
 LANGUAGES = {
     "ZH": "Chinese|CN|ZH|中国翻訳|中国翻译|中國翻譯|中国語|中文|中文版|汉化|漢化",
@@ -174,6 +178,13 @@ def prefix_title(
     return f"[{author}] {value}", False
 
 
+def clean_title(value: str) -> str:
+    """合并空格并去掉末尾杂质；去掉后只剩标签时，x 就是标题本身，保留。"""
+    value = " ".join(value.split())
+    cleaned = NOISE.sub("", value)
+    return cleaned if remove_spans(cleaned, top_spans(cleaned)).strip() else value
+
+
 @dataclass(frozen=True)
 class WorkName:
     base: str
@@ -190,7 +201,7 @@ def work_name(
     value, wbest = author_parts(DUP.sub("", value))
     value, language = language_parts(value, lang)
     value, foreign = prefix_title(value.strip(), author, aliases, prefix)
-    name = " ".join(value.split())
+    name = clean_title(value)
     for suffix in ("wbest" if wbest else None, language):
         if suffix:
             name += f" [{suffix}]"
@@ -688,7 +699,7 @@ def flat_name(
     dup = DUP.search(value)
     wbest = bool(WBEST.search(value) or (title and WBEST.search(title)))
     value = author_parts(DUP.sub("", nfc(title) if title else value))[0]
-    if converted := PDF_DIR.fullmatch(value):
+    if converted := PDF_DIR.fullmatch(value) or NUMBERED_PDF.fullmatch(value):
         value = converted[1]
     value, language = language_parts(value, lang)
     author = None
@@ -696,7 +707,7 @@ def flat_name(
     if span and (tag := " ".join(value[span[0] + 1 : span[1] - 1].split())):
         author = canonical_author(tag, aliases)
         value = f"[{author}] {value[: span[0]]}{value[span[1] :]}"
-    name = " ".join(value.split())
+    name = clean_title(value)
     for suffix in ("wbest" if wbest else None, language):
         if suffix:
             name += f" [{suffix}]"
@@ -809,11 +820,19 @@ def build_flat_plan(
 
 
 def build_gather_plan(
-    root: Path, sources: list[str], destination: str, aliases: dict[str, Any], exclude: list[str]
+    root: Path,
+    sources: list[str],
+    destination: str,
+    aliases: dict[str, Any],
+    exclude: list[str],
+    bundles: list[list[str]],
 ) -> dict[str, Any]:
     libraries: list[Path] = []
     for raw in (*sources, destination):
         library = root / author_component(raw)
+        if len(libraries) == len(sources) and not exists(library):
+            libraries.append(library)  # 目标作者库可以由 apply 新建
+            break
         if library.is_symlink() or not library.is_dir():
             raise ValueError(f"漫画库须是真实目录：{raw}")
         if any(library.samefile(other) for other in libraries):
@@ -826,8 +845,41 @@ def build_gather_plan(
 
     groups: dict[str, list[tuple[Work, WorkName]]] = defaultdict(list)
     source_authors: set[str] = set()
+    # 作者合集：子目录逐个归入该作者，不受数量门槛限制，移空后删除原目录。
+    available = {
+        nfc(str(path.relative_to(root))): path
+        for library in libraries[:-1]
+        for path in flat_works(library)
+    }
+    bundled: set[Path] = set()
+    bundle_files: dict[str, list[Path]] = defaultdict(list)
+    for raw, name in bundles:
+        path = available.get(nfc(raw))
+        if path is None or path in bundled:
+            raise ValueError(f"合集不在来源库或重复指定：{raw}")
+        children = shell_contents(path)
+        if not visible_dirs(path) or any(
+            not visible(child) or not (child.is_dir() or child.is_file()) for child in children
+        ):
+            raise ValueError(f"合集没有子目录或含不可移动项：{raw}")
+        if WBEST.search(path.name) or WBEST.search(name):
+            raise ValueError(f"合集带 [wbest] 标记，请先由用户决定去留：{raw}")
+        author = canonical_author(author_component(nfc(name)), aliases)
+        bundled.add(path)
+        source_authors.add(author)
+        for child in children:
+            if child.is_dir():
+                groups[alias_key(author)].append(
+                    (Work(child, child, author), WorkName(nfc(child.name), None, False, None))
+                )
+            else:
+                bundle_files[alias_key(author)].append(child)
+    bundle_keys = set(groups)
+
     for library in sorted(libraries[:-1]):
         for path in flat_works(library):
+            if path in bundled:
+                continue
             name, author = flat_name(path.name, aliases)
             if author is not None:
                 groups[alias_key(author)].append((Work(path, path, author), name))
@@ -839,10 +891,12 @@ def build_gather_plan(
         if key not in groups:
             raise ValueError(f"排除的作者未出现在来源库：{author}")
         excluded.add(key)
+    if bundle_keys & excluded:
+        raise ValueError("合集的作者同时被排除")
 
     shelves: dict[str, Path] = {}
     shelf_authors: set[str] = set()
-    for shelf in flat_works(target):
+    for shelf in flat_works(target) if target.is_dir() else []:
         author = canonical_author(author_parts(shelf.name)[0], aliases)
         key = alias_key(author)
         if key in shelves:
@@ -862,10 +916,14 @@ def build_gather_plan(
     new_authors, existing_authors = {}, {}
     moves: dict[Path, Path] = {}
     errors: list[dict[str, str]] = []
-    occupied_shelves = {name_key(path.name) for path in entries(target)}
+    occupied_shelves = (
+        {name_key(path.name) for path in entries(target)} if target.is_dir() else set()
+    )
     for key, group in sorted(groups.items()):
         shelf = shelves.get(key)
-        if key in excluded or (shelf is None and len(group) < FREQUENT_WORKS):
+        if key in excluded or (
+            shelf is None and key not in bundle_keys and len(group) < FREQUENT_WORKS
+        ):
             continue
         counts = existing_authors if shelf else new_authors
         if shelf is None:
@@ -886,6 +944,14 @@ def build_gather_plan(
             reserved = set()
         else:
             reserved = {name_key(path.name) for path in entries(shelf)}
+        for path in bundle_files[key]:
+            if name_key(path.name) in reserved:
+                errors.append(
+                    {"path": str(path.relative_to(root)), "reason": "作者目录已有同名文件"}
+                )
+            else:
+                reserved.add(name_key(path.name))
+                moves[path] = shelf / path.name
 
         author = author_parts(shelf.name)[0]
         canonical = canonical_author(author, aliases)
@@ -893,7 +959,7 @@ def build_gather_plan(
         named = []
         for work, flat in group:
             name = work_name(flat.base, author, known)
-            named.append((work, replace(name, dup=flat.dup)))
+            named.append((work, replace(name, dup=flat.dup or name.dup)))
         while True:
             assigned = assign_names(named, shelf, set(reserved), root)
             rejected = {
@@ -921,7 +987,11 @@ def build_gather_plan(
             {"src": str(source.relative_to(root)), "dest": str(dest.relative_to(root))}
             for source, dest in sorted(moves.items())
         ],
-        "remove_empty": [],
+        "remove_empty": [
+            str(path.relative_to(root))
+            for path in sorted(bundled)
+            if all(child in moves for child in shell_contents(path))
+        ],
         "new_authors": new_authors,
         "existing_authors": existing_authors,
         "author_variants": sorted(
@@ -1195,9 +1265,17 @@ def main(argv: list[str] | None = None) -> int:
     gather.add_argument(
         "--from", dest="sources", action="append", required=True, help="来源平铺库名"
     )
-    gather.add_argument("--to", required=True, help="目标作者库名")
+    gather.add_argument("--to", required=True, help="目标作者库名，不存在时由 apply 新建")
     gather.add_argument("--out", type=Path, required=True, help="计划输出路径")
     gather.add_argument("--exclude", action="append", default=[], help="排除的作者")
+    gather.add_argument(
+        "--bundle",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("目录", "作者"),
+        help="来源库中的作者合集（库名/目录名），子目录归入该作者",
+    )
     gather.add_argument("--aliases", type=Path, help="别名表 JSON")
     apply = commands.add_parser("apply", help="校验并执行计划")
     apply.add_argument("plan", type=Path, help="计划 JSON")
@@ -1219,7 +1297,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
             if args.command == "gather":
-                plan = build_gather_plan(root, args.sources, args.to, aliases, args.exclude)
+                plan = build_gather_plan(
+                    root, args.sources, args.to, aliases, args.exclude, args.bundle
+                )
             else:
                 decisions = read_object(args.decisions) if args.decisions else {}
                 build = build_flat_plan if args.layout == "flat" else build_plan

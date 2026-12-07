@@ -52,6 +52,24 @@ def test_author_prefix(title: str, expected: str, foreign: bool) -> None:
         assert name.dup == "abcd"
 
 
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("[作者甲] 作品 [Chinese] x", "[作者甲] 作品 [ZH]"),
+        ("[作者甲] 作品 xxx [wbest] [ZH]", "[作者甲] 作品 [wbest] [ZH]"),
+        ("[作者甲] 作品 [中国語]-1280x", "[作者甲] 作品 [ZH]"),
+        ("作品 x [作者甲]", "[作者甲] 作品"),
+        ("[作者甲] 作品 (2)", "[作者甲] 作品 (2)"),
+        ("[作者甲] 作品 X", "[作者甲] 作品 X"),
+        ("[作者甲] x", "[作者甲] x"),
+    ],
+)
+def test_trailing_noise(title: str, expected: str) -> None:
+    assert comics.work_name(title, "作者甲", set()).base == expected
+    if title.startswith("["):
+        assert comics.flat_name(title, {})[0].base == expected
+
+
 def write(path: Path, data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(data, encoding="utf-8")
@@ -243,7 +261,8 @@ def test_flat_plan_apply_and_undo(tmp_path: Path) -> None:
         ("01[作者乙] 作品 1-3 .pdf", "[作者乙] 作品 1-3"),
         ("002 作品.pdf", "作品"),
         ("02[作者乙] 作品", "02[作者乙] 作品"),
-        ("作品 (1).pdf", "作品 (1).pdf"),
+        ("作品 (1).pdf", "作品 (1)"),
+        ("作品.pdf", "作品.pdf"),
     ],
 )
 def test_flat_cleans_converted_pdf_names(name: str, expected: str) -> None:
@@ -360,5 +379,46 @@ def test_gather_apply_and_undo(tmp_path: Path, capsys: pytest.CaptureFixture[str
         == 0
     )
     assert not json.loads(output.read_text(encoding="utf-8"))["moves"]
+    assert comics.main(["undo", str(log)]) == 0
+    assert snapshot(root) == original
+
+
+def test_gather_bundles_into_new_library(tmp_path: Path) -> None:
+    root = tmp_path / "漫画库"
+    for path in (
+        "亚洲/[作者甲] 一/图.jpg",
+        "欧美/作者甲 Collection/一/图.jpg",
+        "欧美/作者甲 Collection/二 x/01/图.jpg",
+        "欧美/作者甲 Collection/封面.jpg",
+        "欧美/作者甲 Collection/.DS_Store",
+        "欧美/出版系列/第一期/图.jpg",
+        "欧美/[作者乙] 三/图.jpg",
+    ):
+        write(root / path, path)
+    original = snapshot(root)
+    aliases = tmp_path / "aliases.json"
+    write(aliases, "{}")
+    output = tmp_path / "gather.json"
+    args = ["gather", str(root), "--from", "亚洲", "--from", "欧美", "--to", "作者库"]
+    args += ["--aliases", str(aliases), "--out", str(output)]
+    assert comics.main([*args, "--bundle", "欧美/作者甲 Collection", "作者甲"]) == 0
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert data["new_authors"] == {"作者甲": 3}
+    assert data["remove_empty"] == ["欧美/作者甲 Collection"]
+    assert not data["errors"]
+    assert snapshot(root) == original
+
+    log = tmp_path / "log.json"
+    assert comics.main(["apply", str(output), "--log", str(log)]) == 0
+    shelf = root / "作者库/作者甲"
+    names = {child.name for child in shelf.iterdir()}
+    duplicates = {name for name in names if name.startswith("[作者甲] 一 [dup-")}
+    assert len(duplicates) == 1
+    assert names - duplicates == {"[作者甲] 一", "[作者甲] 二", "封面.jpg"}
+    assert (shelf / "[作者甲] 二/01/图.jpg").is_file()
+    assert {child.name for child in (root / "欧美").iterdir()} == {"出版系列", "[作者乙] 三"}
+    assert comics.main(args) == 0
+    assert not json.loads(output.read_text(encoding="utf-8"))["moves"]
+    assert not plan(root / "作者库", tmp_path)[1]["moves"]
     assert comics.main(["undo", str(log)]) == 0
     assert snapshot(root) == original
