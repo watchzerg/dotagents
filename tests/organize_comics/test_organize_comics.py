@@ -1,0 +1,193 @@
+"""在临时目录验证命名、计划与可撤销移动。"""
+
+import importlib.util
+import json
+import sys
+import unicodedata
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "skills/organize-comics/scripts/organize_comics.py"
+_spec = importlib.util.spec_from_file_location("organize_comics", SCRIPT)
+assert _spec is not None and _spec.loader is not None
+comics = importlib.util.module_from_spec(_spec)
+sys.modules["organize_comics"] = comics
+_spec.loader.exec_module(comics)
+
+
+@pytest.mark.parametrize(
+    ("title", "lang", "expected"),
+    [
+        ("[作者] 作品 [中国翻訳] [DL版]", None, "[作者] 作品 [DL版] [ZH]"),
+        ("作品汉化合集 [中国翻訳][某某个人汉化]", None, "作品汉化合集 [某某个人汉化] [ZH]"),
+        ("作品[C]", None, "作品 [ZH]"),
+        ("作品 (全彩 [中国翻訳])", None, "作品 (全彩) [ZH]"),
+        ("[作者 (Chinese)] 作品", None, "[作者] 作品 [ZH]"),
+        ("作品 [English] [ZH]", "JP", "作品 [JP]"),
+        ("作品 (no text) [Notext] [ZH]", "Textless", "作品 [Textless]"),
+        ("作品 [ZH]", None, "作品 [ZH]"),
+    ],
+)
+def test_language(title: str, lang: str | None, expected: str) -> None:
+    assert comics.normalize_language(title, lang) == expected
+
+
+@pytest.mark.parametrize(
+    ("title", "expected", "foreign"),
+    [
+        ("(作品场次) 【作者 别名】 作品", "[作者甲] (作品场次) 作品", False),
+        ("[作者别名 (署名乙)] 作品", "[作者甲] [署名乙] 作品", False),
+        ("[作者别名、作者乙] 作品", "[作者甲] [作者别名、作者乙] 作品", False),
+        ("（作品场次） [作者乙] 作品", "（作品场次） [作者乙] 作品", True),
+        ("[wBEST] 作品 [English] [dup-ABCD]", "[作者甲] 作品 [wbest] [EN]", False),
+    ],
+)
+def test_author_prefix(title: str, expected: str, foreign: bool) -> None:
+    name = comics.work_name(title, "作者甲", {"作者别名"})
+    assert (name.base, name.foreign) == (expected, foreign)
+    if "[dup-" in title:
+        assert name.dup == "abcd"
+
+
+def write(path: Path, data: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data, encoding="utf-8")
+
+
+def snapshot(root: Path) -> dict[str, bytes | None]:
+    return {
+        str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+def plan(root: Path, tmp_path: Path, decisions: dict | None = None) -> tuple[Path, dict]:
+    aliases = tmp_path / "aliases.json"
+    write(aliases, json.dumps({"作者甲": ["作者别名"]}, ensure_ascii=False))
+    output = tmp_path / "plan.json"
+    args = ["plan", str(root), "--aliases", str(aliases), "--out", str(output)]
+    if decisions is not None:
+        choices = tmp_path / "decisions.json"
+        write(choices, json.dumps(decisions, ensure_ascii=False))
+        args.extend(["--decisions", str(choices)])
+    assert comics.main(args) == 0
+    return output, json.loads(output.read_text(encoding="utf-8"))
+
+
+def test_plan_apply_and_undo(tmp_path: Path) -> None:
+    root = tmp_path / "漫画库"
+    for path in (
+        "作者甲 [wbest]/[作者甲] 作品一 [ZH]/图.jpg",
+        "作者别名/作品一 [中文]/图.jpg",
+        "作者别名/说明.txt",
+        "作者甲 [wbest]/外层/中层/作品二 [日文]/图.jpg",
+        "作者甲 [wbest]/外层/中层/.DS_Store",
+        "作者甲 [wbest]/外壳 [EN]/内层/图.jpg",
+        "作者甲 [wbest]/作品三 [KO]/章节甲/图.jpg",
+        "作者甲 [wbest]/[其他作者] 作品四 [ZH]/图.jpg",
+        "author/作品五 [ZH]/图.jpg",
+        "author/[Author] 作品六 [ZH]/图.jpg",
+        "collection [COLLECTION]/原目录/图.jpg",
+    ):
+        write(root / path, path)
+    original = snapshot(root)
+    decision = {
+        "authors": {"作者别名": "作者甲"},
+        "nested": {
+            "作者甲 [wbest]/外层": {"op": "lift"},
+            "作者甲 [wbest]/外层/中层": {"op": "lift", "author": "作者乙"},
+            "作者甲 [wbest]/外壳 [EN]": {"op": "unwrap"},
+            "作者甲 [wbest]/作品三 [KO]": {"op": "keep"},
+        },
+    }
+    path, data = plan(root, tmp_path, decision)
+    assert not data["errors"]
+    assert snapshot(root) == original
+    log = tmp_path / "log.json"
+    assert comics.main(["apply", str(path), "--log", str(log)]) == 0
+    current = snapshot(root)
+    assert "作者乙/[作者乙] 作品二 [JP]/图.jpg" in current
+    assert "作者甲 [wbest]/[作者甲] 外壳 [EN]/图.jpg" in current
+    assert "作者甲 [wbest]/[作者甲] 作品三 [KO]/章节甲/图.jpg" in current
+    assert "作者甲 [wbest]/说明.txt" in current
+    assert "Author/[Author] 作品五 [ZH]/图.jpg" in current
+    assert "Author/[Author] 作品六 [ZH]/图.jpg" in current
+    assert "Collection [COLLECTION]/原目录/图.jpg" in current
+    present = root / "作者甲 [wbest]"
+    assert len(list(present.glob("[[]作者甲] 作品一 [[]ZH] [[]dup-????]"))) == 1
+    _, second = plan(root, tmp_path)
+    assert not second["moves"]
+    assert not second["remove_empty"]
+    assert second["foreign"] == ["作者甲 [wbest]/[其他作者] 作品四 [ZH]"]
+    assert comics.main(["undo", str(log)]) == 0
+    assert snapshot(root) == original
+
+
+def test_undo_after_partial_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "漫画库"
+    write(root / "author/作品一 [ZH]/图.jpg", "甲")
+    write(root / "author/作品二 [ZH]/图.jpg", "乙")
+    original = snapshot(root)
+    path, _ = plan(root, tmp_path)
+    log = tmp_path / "log.json"
+    move = comics.move_item
+
+    def fail_after_first_destination(source: Path, destination: Path) -> None:
+        if destination.name == "[Author] 作品二 [ZH]":
+            assert log.is_file()
+            raise OSError("模拟中途失败")
+        move(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(comics, "move_item", fail_after_first_destination)
+        assert comics.main(["apply", str(path), "--log", str(log)]) == 1
+    assert (root / "Author/[Author] 作品一 [ZH]/图.jpg").is_file()
+    assert comics.main(["undo", str(log)]) == 0
+    assert snapshot(root) == original
+
+
+def test_apply_rejects_occupied_destination(tmp_path: Path) -> None:
+    root = tmp_path / "漫画库"
+    write(root / "作者甲/作品一 [中文]/图.jpg", "甲")
+    write(root / "作者甲/作品二 [中文]/图.jpg", "乙")
+    path, _ = plan(root, tmp_path)
+    write(root / "作者甲/[作者甲] 作品二 [ZH]/图.jpg", "占用")
+    before = snapshot(root)
+    log = tmp_path / "log.json"
+    assert comics.main(["apply", str(path), "--log", str(log)]) == 2
+    assert not log.exists()
+    assert snapshot(root) == before
+
+
+def test_author_file_conflict_keeps_source_author_unchanged(tmp_path: Path) -> None:
+    root = tmp_path / "漫画库"
+    write(root / "作者甲/说明.txt", "甲")
+    write(root / "作者甲/作品一 [ZH]/图.jpg", "甲")
+    write(root / "作者乙/说明.txt", "乙")
+    write(root / "作者乙/[作者乙] 作品二 [ZH]/图.jpg", "乙")
+    original = snapshot(root)
+
+    path, data = plan(root, tmp_path, {"authors": {"作者甲": "作者乙"}})
+    assert [error["path"] for error in data["errors"]] == ["作者甲"]
+    assert not data["moves"]
+    log = tmp_path / "log.json"
+    write(log, "既有日志")
+    assert comics.main(["apply", str(path), "--log", str(log)]) == 2
+    assert log.read_text(encoding="utf-8") == "既有日志"
+    assert snapshot(root) == original
+
+
+def test_decisions_match_decomposed_names(tmp_path: Path) -> None:
+    root = tmp_path / "漫画库"
+    author, work = "ガギ", "[グループ] ゲーム"
+    decomposed = unicodedata.normalize("NFD", f"{author}/外层/{work}")
+    write(root / decomposed / "图.jpg", "甲")
+    decisions = {
+        "authors": {author: "作者丙"},
+        "nested": {f"{author}/外层": {"op": "lift"}},
+        "works": {f"{author}/外层/{work}": {"prefix": True, "lang": "ZH"}},
+    }
+    path, _ = plan(root, tmp_path, decisions)
+    assert comics.main(["apply", str(path), "--log", str(tmp_path / "state/新建/log.json")]) == 0
+    assert (root / f"作者丙/[作者丙] {work} [ZH]/图.jpg").is_file()
