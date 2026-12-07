@@ -12,12 +12,12 @@ disable-model-invocation: true
 
 传入的目录就是改动范围：
 
-- **单个库**（如 `Comic-BW`）：只走[整理步骤](#整理步骤)。
+- **单个库**（如 `Comic-2D-BW`）：只走[整理步骤](#整理步骤)。
 - **父目录**：下面有约定的两组库，各组只在组内汇聚：
 
   | 组 | 平铺库 | 作者库 |
   | --- | --- | --- |
-  | 2D | `Comic-BW`、`Comic-Color` | `Comic-byAuthor` |
+  | 2D | `Comic-2D-BW`、`Comic-2D-Color` | `Comic-2D-byAuthor` |
   | 3D | `Comic-3D-Asia`、`Comic-3D-US` | `Comic-3D-byAuthor` |
 
   先对各库走整理步骤，再按组走[汇聚步骤](#汇聚步骤)。用户只要其中一组或另外指定了库，以用户说的为准。父目录下的其他目录（如 `Comic-3D-短篇`）保持原样。约定的库缺任何一个就停下来问用户，不用名字相近的目录代替；只有 `Comic-3D-byAuthor` 可以不存在，此时跳过它的整理，由汇聚的 `apply` 新建。
@@ -63,7 +63,7 @@ disable-model-invocation: true
 2. **生成计划**：整理步骤执行完后运行（不改动文件）。脚本不认识约定的库名，每次都要写明。下面是 2D 组，3D 组换成对应的库名和输出文件名。
 
    ```sh
-   python3 <脚本> gather "<父目录>" --from Comic-BW --from Comic-Color --to Comic-byAuthor --aliases "<临时目录>/authors.json" --out "<临时目录>/gather-2d.json"
+   python3 <脚本> gather "<父目录>" --from Comic-2D-BW --from Comic-2D-Color --to Comic-2D-byAuthor --aliases "<临时目录>/authors.json" --out "<临时目录>/gather-2d.json"
    ```
 
    每个合集加一条 `--bundle "<平铺库>/<目录名>" "<作者>"`（可重复，目录名用整理后的）。合集的子目录和文件归入该作者，不受 3 部门槛限制，移空的原目录会删除。作者名去掉 `Collection`、`Sets` 这类字样，与库中已有的标签一致。合集目录带 `[wbest]` 时，标记跟到新建的作者目录。作者库已有该作者但没有标记时脚本会报错：经用户同意后，先用整理步骤的 `authors` 决策把作者目录改成 `作者 [wbest]`，再重新生成。

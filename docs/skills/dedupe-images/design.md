@@ -1,6 +1,6 @@
 # dedupe-images 设计说明
 
-维护 [`skills/dedupe-images`](../../../skills/dedupe-images/SKILL.md) 前先读本文。精确规则与阈值以 [`scripts/dedupe_images.py`](../../../skills/dedupe-images/scripts/dedupe_images.py) 的常量与函数说明为准；案例判断规则与决策文件格式以 SKILL.md 为准；本文只记取舍及其依据。文中的真实库指 `Comic-byAuthor`（原名 `Comic-BW-byAuthor`） 与 `pic_dup_to_2T`。
+维护 [`skills/dedupe-images`](../../../skills/dedupe-images/SKILL.md) 前先读本文。精确规则与阈值以 [`scripts/dedupe_images.py`](../../../skills/dedupe-images/scripts/dedupe_images.py) 的常量与函数说明为准；案例判断规则与决策文件格式以 SKILL.md 为准；本文只记取舍及其依据。文中的真实库指 `Comic-2D-byAuthor`（原名 `Comic-BW-byAuthor`、`Comic-byAuthor`）与 `pic_dup_to_2T`。
 
 ## 目标与边界
 
