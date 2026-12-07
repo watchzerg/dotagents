@@ -97,6 +97,7 @@ dotagents/
 │   └── setup-project/              # 项目初始化（Beads、文档结构模板、工具链模板）
 ├── docs/testing.md                 # 本仓库测试的保留范围，删改测试前阅读
 ├── docs/skills/<name>/             # 各 skill 的设计说明与调研，维护者阅读
+├── docs/todo/                      # 尚未开始的待办，每项一个文件，完成后删除
 ├── tests/                          # 安装器测试与各 skill 脚本测试（tests/<name>/）
 ├── mise.toml / mise.lock           # uv 版本 line 与精确版本，以及开发任务
 ├── mise-tasks/                     # 需要转发多段参数的 mise 文件任务（fmt）
