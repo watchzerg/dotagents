@@ -27,6 +27,8 @@ _spec.loader.exec_module(comics)
         ("作品 [English] [ZH]", "JP", "作品 [JP]"),
         ("作品 (no text) [Notext] [ZH]", "Textless", "作品 [Textless]"),
         ("作品 [ZH]", None, "作品 [ZH]"),
+        ("作品 [4K掃圖組]", None, "作品 [4K掃圖組] [ZH]"),
+        ("作品 [4K掃圖組] [日文]", None, "作品 [4K掃圖組] [JP]"),
     ],
 )
 def test_language(title: str, lang: str | None, expected: str) -> None:
@@ -62,11 +64,13 @@ def snapshot(root: Path) -> dict[str, bytes | None]:
     }
 
 
-def plan(root: Path, tmp_path: Path, decisions: dict | None = None) -> tuple[Path, dict]:
+def plan(
+    root: Path, tmp_path: Path, decisions: dict | None = None, layout: str = "author"
+) -> tuple[Path, dict]:
     aliases = tmp_path / "aliases.json"
     write(aliases, json.dumps({"作者甲": ["作者别名"]}, ensure_ascii=False))
     output = tmp_path / "plan.json"
-    args = ["plan", str(root), "--aliases", str(aliases), "--out", str(output)]
+    args = ["plan", str(root), "--layout", layout, "--aliases", str(aliases), "--out", str(output)]
     if decisions is not None:
         choices = tmp_path / "decisions.json"
         write(choices, json.dumps(decisions, ensure_ascii=False))
@@ -191,3 +195,59 @@ def test_decisions_match_decomposed_names(tmp_path: Path) -> None:
     path, _ = plan(root, tmp_path, decisions)
     assert comics.main(["apply", str(path), "--log", str(tmp_path / "state/新建/log.json")]) == 0
     assert (root / f"作者丙/[作者丙] {work} [ZH]/图.jpg").is_file()
+
+
+def test_flat_plan_apply_and_undo(tmp_path: Path) -> None:
+    root = tmp_path / "平铺库"
+    for path in (
+        "(C97) [作者别名] 作品一 [中文]/图.jpg",
+        "[作者甲] 作品一 [ZH]/图.jpg",
+        "[中国翻訳][社团 (作者乙)] 作品二 [wbest]/1/图.jpg",
+        "作者丙] 作品三 [wbest]/图.jpg",
+        "作品四  上 [English]/图.jpg",
+        "[作者别名] 作品五 [中文]/图.jpg",
+        "[作者甲] 作品五 [ZH]/图.jpg",
+        "杂图 [collection]/原样/图.jpg",
+        "说明.txt",
+    ):
+        write(root / path, path)
+    original = snapshot(root)
+    decisions = {"works": {"作者丙] 作品三 [wbest]": {"title": "[作者丙] 作品三", "lang": "JP"}}}
+    path, data = plan(root, tmp_path, decisions, "flat")
+    assert data["no_author"] == ["作品四  上 [English]"]
+    assert not data["errors"]
+    log = tmp_path / "log.json"
+    assert comics.main(["apply", str(path), "--log", str(log)]) == 0
+    names = {child.name for child in root.iterdir()}
+    dup = {name for name in names if "[dup-" in name}
+    assert len(dup) == 1 and dup.pop().startswith("[作者甲] 作品五 [ZH] [dup-")
+    assert {name for name in names if "[dup-" not in name} == {
+        "[作者甲] (C97) 作品一 [ZH]",
+        "[作者甲] 作品一 [ZH]",
+        "[社团 (作者乙)] 作品二 [wbest] [ZH]",
+        "[作者丙] 作品三 [wbest] [JP]",
+        "作品四 上 [EN]",
+        "[作者甲] 作品五 [ZH]",
+        "杂图 [collection]",
+        "说明.txt",
+    }
+    assert (root / "[社团 (作者乙)] 作品二 [wbest] [ZH]/1/图.jpg").is_file()
+    assert not plan(root, tmp_path, layout="flat")[1]["moves"]
+    assert comics.main(["undo", str(log)]) == 0
+    assert snapshot(root) == original
+
+
+def test_flat_scan_reports_author_hints(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, library = tmp_path / "平铺库", tmp_path / "作者库"
+    for name in ("[作者乙] 一", "[社团 (作者乙)] 二", "[作者乙] 三", "[作者丁] 四", "五"):
+        write(root / name / "图.jpg", name)
+    write(library / "作者丁 [wbest]/[作者丁] 六/图.jpg", "六")
+    aliases = tmp_path / "aliases.json"
+    write(aliases, "{}")
+    args = ["scan", str(root), "--layout", "flat", "--aliases", str(aliases)]
+    assert comics.main([*args, "--author-library", str(library)]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["author_variants"] == [["作者乙", "社团 (作者乙)"]]
+    assert list(data["frequent_authors"].values()) == [3]
+    assert data["in_author_library"] == {"作者丁": "作者丁 [wbest]"}
+    assert data["no_author"] == ["五"]

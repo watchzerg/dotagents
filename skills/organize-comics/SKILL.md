@@ -1,28 +1,31 @@
 ---
 name: organize-comics
-description: "Organize an author/work comic library: flatten nesting, normalize author prefixes and language suffixes, with undo."
+description: "Organize a comic library (author/work or flat layout): flatten nesting, normalize author prefixes and language suffixes, with undo."
 disable-model-invocation: true
 ---
 
 # 漫画目录整理
 
-整理“作者/作品”两层的漫画库，作品名统一为 `[作者] 标题 [wbest] [ZH]`。脚本 `scripts/organize_comics.py` 负责扫描、命名、执行和撤销，模型负责判断嵌套类型、作者别名和语言。目录的移动和改名只经 `apply`、`undo` 完成；计划 JSON 只读。需要 `python3` 3.14+（只用标准库）。下文 `<脚本>` 指该脚本的完整路径；`<临时目录>` 用会话临时目录。
+整理漫画库，作品名统一为 `[作者] 标题 [wbest] [ZH]`。脚本 `scripts/organize_comics.py` 负责扫描、命名、执行和撤销，模型负责判断嵌套类型、作者别名和语言。目录的移动和改名只经 `apply`、`undo` 完成；计划 JSON 只读。需要 `python3` 3.14+（只用标准库）。下文 `<脚本>` 指该脚本的完整路径；`<临时目录>` 用会话临时目录。
 
-只支持两层目录。总目录的子目录直接就是作品时，告诉用户平铺模式尚未实现并停止。
+支持两种布局，`scan` 与 `plan` 都要传 `--layout`：
+
+- `author`：总目录下是作者，作者目录下是作品。
+- `flat`：总目录下直接是作品。作品里的子目录是分卷、章节，不是独立作品。
 
 ## 步骤
 
-1. **确定总目录**：取用户给出的路径；没给就问。
-2. **扫描**：运行 `python3 <脚本> scan "<总目录>"`（不改动文件）。
+1. **确定总目录与布局**：路径取用户给出的；没给就问。布局以用户说的为准；没说就列出总目录和几个子目录的内容来判断，两种混杂或拿不准时问用户。
+2. **扫描**：运行 `python3 <脚本> scan "<总目录>" --layout <布局>`（不改动文件）。`flat` 且同级有 `<总目录名>-byAuthor` 时，加 `--author-library "<该目录>"`。
 3. **判断**：按[判断规则](#判断规则)写 `<临时目录>/decisions.json`，并列出别名表要新增的条目。别名表是 `${XDG_CONFIG_HOME:-~/.config}/organize-comics/authors.json`，格式 `{"作者名": ["别名", ...]}`。先把现有内容加新增条目写到 `<临时目录>/authors.json`，用户确认后再写回。
 4. **生成计划**（不改动文件）：
 
    ```sh
-   python3 <脚本> plan "<总目录>" --decisions "<临时目录>/decisions.json" --aliases "<临时目录>/authors.json" --out "<临时目录>/plan.json"
+   python3 <脚本> plan "<总目录>" --layout <布局> --decisions "<临时目录>/decisions.json" --aliases "<临时目录>/authors.json" --out "<临时目录>/plan.json"
    ```
 
    退出码 2 是决策无效，按提示修正。通读“原路径 → 新路径”，发现标题丢字、前缀重复或归属不对，就修正决策或别名表后重新生成；规则本身有错时停下报告用户。
-5. **请用户确认**：列出作者目录的改名与合并、新增别名、每个嵌套目录的处理和理由、模型判断的语言、`foreign` 与 `errors`。作品改名给出各类数量和代表例子，并给出完整计划的路径。用户可以逐条改；未经确认不执行。
+5. **请用户确认**：先写明按哪种布局处理，再列出作者目录的改名与合并、新增别名、每个嵌套目录的处理和理由、模型判断的语言、`foreign` 与 `errors`。`flat` 没有作者目录与嵌套处理，改为列出每条 `title` 修正、`no_author`、`frequent_authors` 与 `in_author_library`。作品改名给出各类数量和代表例子，并给出完整计划的路径。用户可以逐条改；未经确认不执行。
 6. **执行**：把确认后的别名表写回，然后运行下面的命令。日志用于撤销，放在会话结束后仍保留的位置，文件名带时间。
 
    ```sh
@@ -30,9 +33,11 @@ disable-model-invocation: true
    ```
 
    退出码 2 表示目录已变化、未做改动，回到第 2 步。退出码 1 表示中途失败：报告原因和日志路径，由用户决定是否 `undo`。
-7. **核对**：不带 `--decisions` 再次 `plan`，应没有待执行的改动。向用户报告数量、未处理项、日志路径和撤销命令 `python3 <脚本> undo "<日志>"`。有 `[dup-xxxx]` 或同名作品组时，建议用户运行 `/dedupe-images`。
+7. **核对**：用同一布局、不带 `--decisions` 再次 `plan`，应没有待执行的改动。向用户报告数量、未处理项、日志路径和撤销命令 `python3 <脚本> undo "<日志>"`。有 `[dup-xxxx]` 或同名作品组时，建议用户运行 `/dedupe-images`。
 
 ## 判断规则
+
+“嵌套目录”和“作者”两节用于 `author`，“平铺布局”用于 `flat`，“语言”两者通用。
 
 ### 嵌套目录
 
@@ -48,9 +53,21 @@ disable-model-invocation: true
 - `foreign` 是开头标签不属于该作者的作品。标签是汉化组、来源或分类时写 `"prefix": true`；是别的作者时不写，列给用户决定。
 - 首字母大写、`[wbest]`（用户的人工标记）和 `[collection]`（内部不碰）由脚本处理，不写进决策。
 
+### 平铺布局
+
+脚本把开头标签当作作者，移到最前面。通读 `authors`，只在下列情况写决策或别名：
+
+- `author_variants` 是署名相同的不同写法：确认是同一人后写进别名表，作者名优先用本语言、信息更全的写法。只有罗马字的不逐个查。
+- 括号残缺（`作者] 标题`、`[作者 标题`）：用 `title` 写出补全后的名称，只补括号，不改标题文字。
+- 开头标签是汉化组、来源等而不是作者：用 `title` 把它移到标题后面；名称里另有作者标签时把作者放到最前。
+- 选集：用 `title` 把 `(Anthology)` 写成 `[Anthology]`。
+- `no_author` 中其余的保持无前缀。被 `...` 截断、只有数字、以 `.pdf` 等扩展名结尾的异常名称单独列给用户，不猜。
+- 嵌套不处理。子目录明显是独立刊物或作品时（如整套杂志）告诉用户，由用户自己移动。
+- `frequent_authors` 与 `in_author_library` 只转述，由用户决定是否移到作者库。
+
 ### 语言
 
-名称里有唯一语言标签时脚本自动处理。`language_unknown` 中：
+名称里有唯一语言标签，或没有语言标签但有已知制作组（目前是 `[4K掃圖組]`，中文）时，脚本自动处理。`language_unknown` 中：
 
 - 有汉化组名等明确线索的，写 `lang`，取值 `ZH`、`JP`、`EN`、`KO`、`Textless`。
 - 标签互相冲突的，列给用户决定。
@@ -75,3 +92,9 @@ disable-model-invocation: true
 - `authors`：多个目录写同一个新名字即合并。
 - `nested`：没写的按 `keep`。`lift` 下的子目录仍有嵌套时，用原路径另写一条。
 - `works`：被 `lift` 的作品也用原路径。
+
+`flat` 只支持 `works`，每项可写 `title`（修正后的名称）和 `lang`，`[wbest]` 不用重复写：
+
+```json
+{"works": {"作者] 作品 [wbest]": {"title": "[作者] 作品", "lang": "ZH"}}}
+```

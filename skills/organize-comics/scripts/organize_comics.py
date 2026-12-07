@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""为两层漫画库生成整理计划，执行并撤销目录移动。"""
+"""为漫画库生成整理计划，执行并撤销目录移动。
+
+布局由 --layout 指定：author 为“作者/作品”两层，flat 为总目录下直接是作品。
+规则与取舍见 dotagents 仓库的 docs/skills/organize-comics/design.md。
+"""
 
 import argparse
 import base64
@@ -16,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 VERSION = 1
+# 平铺布局中同一作者达到该数量时，提示可移到作者库。
+FREQUENT_WORKS = 3
 BRACKETS = {"[": "]", "(": ")", "（": "）", "【": "】"}
 WBEST = re.compile(r"\[wbest\]", re.IGNORECASE)
 DUP = re.compile(r"\[dup-([0-9a-f]{4})\]", re.IGNORECASE)
@@ -27,6 +33,8 @@ LANGUAGES = {
     "KO": "Korean|KO|韓国翻訳",
     "Textless": "Textless|No Text|Notext",
 }
+# 用户确认过作品语言的制作组：没有语言标签时据此判断，组名标签保留。
+GROUP_LANGUAGES = {"4k掃圖組": "ZH"}
 LANGUAGE_TAGS = {
     tag.casefold(): language for language, tags in LANGUAGES.items() for tag in tags.split("|")
 }
@@ -72,12 +80,15 @@ def remove_spans(value: str, spans: list[tuple[int, int]]) -> str:
 
 def language_parts(value: str, override: str | None = None) -> tuple[str, str | None]:
     tags = []
+    groups_found = set()
     for left, right in bracket_spans(value):
         content = value[left + 1 : right - 1].strip()
+        if group_language := GROUP_LANGUAGES.get(content.casefold()):
+            groups_found.add(group_language)
         language = "ZH" if value[left:right] == "[C]" else LANGUAGE_TAGS.get(content.casefold())
         if language:
             tags.append((left, right, language))
-    languages = {language for _, _, language in tags}
+    languages = {language for _, _, language in tags} or groups_found
     target = override or (next(iter(languages)) if len(languages) == 1 else None)
     if target is None:
         return value, None
@@ -577,6 +588,47 @@ def build_plan(root: Path, aliases: dict[str, Any], decisions: dict[str, Any]) -
     }
 
 
+def inspect_work(
+    work: Path,
+    root: Path,
+    language: str | None,
+    result: dict[str, Any],
+    labels: Counter[str],
+    titles: dict[str, list[str]],
+) -> None:
+    """收集两种布局共用的材料：语言线索、标签、同名标题、压缩包和嵌套。"""
+    path = str(work.relative_to(root))
+    if not language:
+        key = (
+            "translation_clues"
+            if re.search(r"翻[译訳譯]|汉化|漢化|translat", work.name, re.IGNORECASE)
+            else "language_unknown"
+        )
+        result[key].append(path)
+    spans = top_spans(work.name)
+    labels.update(work.name[left:right] for left, right in spans if work.name[left] in "[【")
+    title = name_key(" ".join(remove_spans(work.name, spans).split()))
+    if title:
+        titles[title].append(path)
+    children = visible_dirs(work)
+    files = [child for child in entries(work) if visible(child) and child.is_file()]
+    if files and not children and all(file.suffix.lower() in ARCHIVES for file in files):
+        result["archives_only"].append(path)
+    pending = [work] if children else []
+    while pending:
+        parent = pending.pop()
+        subdirs = visible_dirs(parent)
+        if not subdirs:
+            continue
+        direct_files = [child for child in entries(parent) if visible(child) and child.is_file()]
+        result["nested"][str(parent.relative_to(root))] = {
+            "children": [child.name for child in subdirs],
+            "image_count": sum(file.suffix.lower() in IMAGES for file in direct_files),
+            "file_count": len(direct_files),
+        }
+        pending.extend(reversed(subdirs))
+
+
 def scan(root: Path, aliases: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {
         "authors": {},
@@ -595,46 +647,176 @@ def scan(root: Path, aliases: dict[str, Any]) -> dict[str, Any]:
         labels: Counter[str] = Counter()
         titles: dict[str, list[str]] = defaultdict(list)
         for work in visible_dirs(directory):
-            path = str(work.relative_to(root))
             name = work_name(work.name, author, known)
             if name.foreign:
-                result["foreign"].append(path)
-            if not name.language:
-                key = (
-                    "translation_clues"
-                    if re.search(r"翻[译訳譯]|汉化|漢化|translat", work.name, re.IGNORECASE)
-                    else "language_unknown"
-                )
-                result[key].append(path)
-            spans = top_spans(work.name)
-            labels.update(
-                work.name[left:right] for left, right in spans if work.name[left] in "[【"
-            )
-            title = name_key(" ".join(remove_spans(work.name, spans).split()))
-            if title:
-                titles[title].append(path)
-            children = visible_dirs(work)
-            files = [child for child in entries(work) if visible(child) and child.is_file()]
-            if files and not children and all(file.suffix.lower() in ARCHIVES for file in files):
-                result["archives_only"].append(path)
-            pending = [work] if children else []
-            while pending:
-                parent = pending.pop()
-                subdirs = visible_dirs(parent)
-                if not subdirs:
-                    continue
-                direct_files = [
-                    child for child in entries(parent) if visible(child) and child.is_file()
-                ]
-                result["nested"][str(parent.relative_to(root))] = {
-                    "children": [child.name for child in subdirs],
-                    "image_count": sum(file.suffix.lower() in IMAGES for file in direct_files),
-                    "file_count": len(direct_files),
-                }
-                pending.extend(reversed(subdirs))
+                result["foreign"].append(str(work.relative_to(root)))
+            inspect_work(work, root, name.language, result, labels, titles)
         result["authors"][directory.name] = dict(labels)
         result["similar_titles"].extend(paths for paths in titles.values() if len(paths) > 1)
     return result
+
+
+def leading_tag(value: str) -> tuple[int, int] | None:
+    """开头的方括号标签，前面只允许有 `(C97)` 这类圆括号组。"""
+    start = 0
+    for left, right in top_spans(value):
+        if value[start:left].strip():
+            return None
+        if value[left] in "[【":
+            return left, right
+        start = right
+    return None
+
+
+def canonical_author(tag: str, aliases: dict[str, Any]) -> str:
+    key = alias_key(tag)
+    for name, others in aliases.items():
+        if key in {alias_key(other) for other in (name, *others)}:
+            return nfc(name)
+    return author_name(tag)
+
+
+def flat_name(
+    value: str, aliases: dict[str, Any], *, lang: str | None = None, title: str | None = None
+) -> tuple[WorkName, str | None]:
+    """平铺布局的成品名与作者；title 是模型修正后的名称，代替原名参与命名，原有标记保留。"""
+    value = nfc(value)
+    dup = DUP.search(value)
+    wbest = bool(WBEST.search(value) or (title and WBEST.search(title)))
+    value = author_parts(DUP.sub("", nfc(title) if title else value))[0]
+    value, language = language_parts(value, lang)
+    author = None
+    span = leading_tag(value)
+    if span and (tag := " ".join(value[span[0] + 1 : span[1] - 1].split())):
+        author = canonical_author(tag, aliases)
+        value = f"[{author}] {value[: span[0]]}{value[span[1] :]}"
+    name = " ".join(value.split())
+    for suffix in ("wbest" if wbest else None, language):
+        if suffix:
+            name += f" [{suffix}]"
+    return WorkName(name.strip(), dup[1].lower() if dup else None, author is None, language), author
+
+
+def flat_works(root: Path) -> list[Path]:
+    return [path for path in visible_dirs(root) if not COLLECTION.search(path.name)]
+
+
+def signature(author: str) -> str:
+    """`社团 (作者)` 取作者，用于发现同一作者的不同写法。"""
+    group = re.fullmatch(r".+?\s*[（(]([^()（）]+)[）)]", author)
+    return alias_key(group[1] if group else author)
+
+
+def scan_flat(root: Path, aliases: dict[str, Any], library: Path | None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "authors": {},
+        "author_variants": [],
+        "frequent_authors": {},
+        "in_author_library": {},
+        "no_author": [],
+        "nested": {},
+        "language_unknown": [],
+        "translation_clues": [],
+        "archives_only": [],
+        "similar_titles": [],
+    }
+    authors: Counter[str] = Counter()
+    labels: Counter[str] = Counter()
+    titles: dict[str, list[str]] = defaultdict(list)
+    for work in flat_works(root):
+        name, author = flat_name(work.name, aliases)
+        if author is None:
+            result["no_author"].append(work.name)
+        else:
+            authors[author] += 1
+        inspect_work(work, root, name.language, result, labels, titles)
+    people: dict[str, list[str]] = defaultdict(list)
+    for author in sorted(authors):
+        people[signature(author)].append(author)
+    shelves: dict[str, str] = {}
+    for directory in visible_dirs(library) if library else []:
+        if not COLLECTION.search(directory.name):
+            base = author_parts(directory.name)[0]
+            for key in (signature(base), alias_key(base)):
+                shelves[key] = directory.name
+    for key, names in people.items():
+        total = sum(authors[name] for name in names)
+        if len(names) > 1:
+            result["author_variants"].append(names)
+        if total >= FREQUENT_WORKS:
+            result["frequent_authors"][names[0]] = total
+        for name in names:
+            shelf = shelves.get(alias_key(name)) or shelves.get(key)
+            if shelf:
+                result["in_author_library"][name] = shelf
+    result["authors"] = dict(sorted(authors.items()))
+    result["similar_titles"] = [paths for paths in titles.values() if len(paths) > 1]
+    return result
+
+
+def build_flat_plan(
+    root: Path, aliases: dict[str, Any], decisions: dict[str, Any]
+) -> dict[str, Any]:
+    if decisions.keys() - {"works"}:
+        raise ValueError("平铺布局的决策只支持 works")
+    choices: dict[str, dict[str, Any]] = {}
+    for path, raw in require_object(decisions.get("works", {}), "works").items():
+        choice = require_object(raw, path)
+        title = choice.get("title")
+        if (
+            choice.keys() - {"title", "lang"}
+            or ("lang" in choice and choice["lang"] not in tuple(LANGUAGES))
+            or ("title" in choice and not (isinstance(title, str) and title.strip()))
+        ):
+            raise ValueError(f"无效的作品决策：{path}")
+        if title:
+            author_component(title)
+        choices[nfc(path)] = choice
+    works = flat_works(root)
+    missing = choices.keys() - {nfc(work.name) for work in works}
+    if missing:
+        raise ValueError(f"作品决策不可用：{sorted(missing)}")
+
+    reserved = {name_key(path.name) for path in entries(root) if path not in set(works)}
+    group: list[tuple[Work, WorkName]] = []
+    no_author, unknown = [], []
+    for work in works:
+        name, author = flat_name(work.name, aliases, **choices.get(nfc(work.name), {}))
+        if author is None:
+            no_author.append(work.name)
+        if not name.language:
+            unknown.append(work.name)
+        group.append((Work(work, work, ""), name))
+
+    errors: list[dict[str, str]] = []
+    while True:
+        assigned = assign_names(group, root, set(reserved), root)
+        # 名称为空或以点开头会变成无效或隐藏目录，与超长一样保留原名。
+        rejected = {
+            work.source: "作品名超过 255 字节" if len(name.encode()) > 255 else "整理后的名称不可用"
+            for work, name in assigned
+            if len(name.encode()) > 255 or not name or name.startswith((".", " "))
+        }
+        if not rejected:
+            break
+        for source, reason in sorted(rejected.items()):
+            errors.append({"path": source.name, "reason": reason})
+            reserved.add(name_key(source.name))
+        group = [(work, name) for work, name in group if work.source not in rejected]
+
+    return {
+        "version": VERSION,
+        "root": str(root),
+        "moves": [
+            {"src": work.source.name, "dest": name}
+            for work, name in sorted(assigned, key=lambda item: item[0].source)
+            if nfc(work.source.name) != nfc(name)
+        ],
+        "remove_empty": [],
+        "no_author": no_author,
+        "language_unknown": unknown,
+        "errors": errors,
+    }
 
 
 def write_json(path: Path, data: dict[str, Any], *, exclusive: bool = False) -> None:
@@ -884,12 +1066,15 @@ def load_aliases(path: Path | None) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="整理两层漫画库。")
+    parser = argparse.ArgumentParser(description="整理漫画库。")
     commands = parser.add_subparsers(dest="command", required=True, title="命令")
     for command, help_text in (("scan", "扫描并输出判断材料"), ("plan", "生成整理计划")):
         reader = commands.add_parser(command, help=help_text)
         reader.add_argument("root", type=Path, help="漫画库总目录")
+        reader.add_argument("--layout", choices=("author", "flat"), required=True, help="目录布局")
         reader.add_argument("--aliases", type=Path, help="别名表 JSON")
+        if command == "scan":
+            reader.add_argument("--author-library", type=Path, help="平铺布局用来对照的作者库")
         if command == "plan":
             reader.add_argument("--out", type=Path, required=True, help="计划输出路径")
             reader.add_argument("--decisions", type=Path, help="决策 JSON")
@@ -909,14 +1094,23 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"总目录不可用：{root}")
         aliases = load_aliases(args.aliases)
         if args.command == "scan":
-            print(json.dumps(scan(root, aliases), ensure_ascii=False, indent=2))
+            library = args.author_library
+            if library and (args.layout != "flat" or not library.is_dir()):
+                raise ValueError("--author-library 须是目录，且只用于平铺布局")
+            data = (
+                scan_flat(root, aliases, library) if args.layout == "flat" else scan(root, aliases)
+            )
+            print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
             decisions = read_object(args.decisions) if args.decisions else {}
-            plan = build_plan(root, aliases, decisions)
+            build = build_flat_plan if args.layout == "flat" else build_plan
+            plan = build(root, aliases, decisions)
             write_json(args.out, plan)
             for move in plan["moves"]:
                 print(f"{move['src']} → {move['dest']}")
-            for field in ("foreign", "language_unknown", "errors"):
+            for field in ("foreign", "no_author", "language_unknown", "errors"):
+                if field not in plan:
+                    continue
                 print(f"{field} = {json.dumps(plan[field], ensure_ascii=False)}")
         return 0
     except (KeyError, TypeError, ValueError, OSError) as exc:
