@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""按旧管线顺序模拟下载目录整理，并生成可撤销的净移动计划。"""
+"""按整理阶段顺序模拟下载目录整理，并生成可撤销的净移动计划。"""
 
 import argparse
 import hashlib
@@ -38,6 +38,7 @@ VIDEO_BUCKETS = ("movie", "us_vr", "us", "jav_vr", "jav", "misc")
 REASON_LABELS = {
     "junk_keyword": "命中垃圾关键字",
     "zero_bytes": "空文件",
+    "system_file": "macOS 系统文件",
     "misc_extension": "命中删除扩展名",
     "small_misc": "体积较小的杂项",
     "small_video": "体积较小的视频",
@@ -307,7 +308,15 @@ def junk_keyword(stem: str) -> str | None:
     return rules.first_matching_keyword(stem, rules.DEFAULT_JUNK_KEYWORDS_EXPANDED)
 
 
-def jav_route(path: Path, size: int) -> tuple[Path | None, str]:
+def is_system_file(name: str) -> bool:
+    return name == ".DS_Store" or name.startswith("._")
+
+
+def jav_route(
+    path: Path, size: int, directory_serial: rules.SerialId | None
+) -> tuple[Path | None, str]:
+    if is_system_file(path.name):
+        return None, "system_file"
     keyword = junk_keyword(path.stem)
     if keyword is not None and size < rules.DEFAULT_JUNK_CLEANUP_MAX_BYTES:
         return None, f"junk_keyword:{keyword}"
@@ -325,9 +334,7 @@ def jav_route(path: Path, size: int) -> tuple[Path | None, str]:
         return Path("archive") / basename, "archive"
     if kind == "video" and size < rules.JAV_VIDEO_SMALL_DELETE_BYTES:
         return None, "small_video"
-    filename, serial = rules.generate_jav_filename(
-        path.name, strip_substrings=rules.DEFAULT_JAV_FILENAME_STRIP_SUBSTRINGS
-    )
+    filename, serial = rules.generate_jav_filename(path.name, directory_serial)
     if serial is not None:
         return Path("sorted") / rules.generate_sorted_dir(serial) / filename, f"serial:{serial}"
     if kind == "image":
@@ -338,7 +345,13 @@ def jav_route(path: Path, size: int) -> tuple[Path | None, str]:
 def run_jav(tree: Tree, batch: Path) -> None:
     for node in tree.source.postorder():
         if node.kind == "file":
-            route, reason = jav_route(Path(node.name), node.size)
+            directories = []
+            parent = node.parent
+            while parent is not None and parent is not tree.source:
+                directories.append(parent.name)
+                parent = parent.parent
+            serial = rules.directory_serial_id(directories)
+            route, reason = jav_route(Path(node.name), node.size, serial)
             if route is None:
                 tree.quarantine(node, batch, reason)
             else:
@@ -355,7 +368,9 @@ def raw_clean(tree: Tree, root: Node, batch: Path) -> None:
             continue
         path = Path(node.name)
         keyword = junk_keyword(path.stem)
-        if path.suffix.lower() in rules.DEFAULT_MISC_FILE_DELETE_EXTENSIONS:
+        if is_system_file(node.name):
+            tree.quarantine(node, batch, "system_file")
+        elif path.suffix.lower() in rules.DEFAULT_MISC_FILE_DELETE_EXTENSIONS:
             tree.quarantine(node, batch, "misc_extension")
         elif keyword is not None and node.size < rules.DEFAULT_JUNK_CLEANUP_MAX_BYTES:
             tree.quarantine(node, batch, f"junk_keyword:{keyword}")
@@ -409,16 +424,26 @@ def raw_flatten_routes(files: list[Node]) -> list[str] | None:
     return routes if 1 <= main_videos <= 5 else None
 
 
+def flattened_name(directory: str, name: str) -> str:
+    """拆目录时在文件名前加目录名，但不让目录名改变文件自己的番号。"""
+    path = Path(name)
+    # 下载包常用下划线代替空格，视为同名。
+    if path.stem.replace("_", " ") == directory.replace("_", " "):
+        return name
+    joined = f"{directory} {path.stem}"
+    own = rules.recognize_serial_id(path.stem)
+    if own is not None and rules.recognize_serial_id(joined) != own:
+        return name
+    return joined + path.suffix
+
+
 def raw_classify_dir(tree: Tree, root: Node) -> None:
     entries = root.entries()
     if all(node.kind == "file" for node in entries):
         routes = raw_flatten_routes(entries)
         if routes is not None:
             for node, folder in zip(entries, routes, strict=True):
-                path = Path(node.name)
-                name = (
-                    path.name if path.stem == root.name else f"{root.name}_{path.stem}{path.suffix}"
-                )
+                name = flattened_name(root.name, node.name)
                 tree.move(
                     node, tree.output(Path(folder)), rules.normalize_move_basename(name), "flatten"
                 )
@@ -443,7 +468,9 @@ def raw_classify_dir(tree: Tree, root: Node) -> None:
 def run_raw(tree: Tree, batch: Path) -> list[str]:
     misc = Path("files_misc")
     for node in tree.source.entries():
-        if node.kind == "file":
+        if node.kind == "file" and is_system_file(node.name):
+            tree.quarantine(node, batch, "system_file")
+        elif node.kind == "file":
             tree.move(
                 node, tree.output(misc), rules.normalize_move_basename(node.name), "raw_input"
             )
@@ -471,13 +498,19 @@ def run_raw(tree: Tree, batch: Path) -> list[str]:
     for node in files_misc.entries():
         if node.kind != "file":
             continue
+        assert node.original is not None
+        # 拼接的目录名可能以 `._` 开头，所以看原始文件名。
+        if is_system_file(node.original.name):
+            continue
         path = Path(node.name)
         keyword = junk_keyword(path.stem)
         kind = media_kind(path.suffix, RAW_MEDIA)
         if keyword is not None:
             route, reason = Path("files_to_delete"), f"junk_keyword:{keyword}"
         elif kind in {"video", "subtitle"}:
-            bucket, subdir, serial = rules.classify_video_bucket_and_subdir(path.stem)
+            bucket, subdir, serial = rules.classify_video_bucket_and_subdir(
+                path.stem, node.original.stem
+            )
             route = Path(f"files_video_{bucket}")
             if subdir is not None:
                 route /= subdir
@@ -486,7 +519,6 @@ def run_raw(tree: Tree, batch: Path) -> list[str]:
             route, reason = Path(FILE_ROUTES[kind]), kind
         else:
             continue
-        assert node.original is not None
         if node.original.parent == files_misc.original:
             reclassified.append(str(node.original))
         tree.move(node, tree.output(route), rules.normalize_move_basename(node.name), reason)

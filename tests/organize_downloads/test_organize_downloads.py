@@ -1,4 +1,4 @@
-"""用虚拟下载目录验证旧管线的分类结果和撤销。"""
+"""用虚拟下载目录验证分类结果和撤销。"""
 
 import importlib.util
 import json
@@ -20,7 +20,7 @@ _spec.loader.exec_module(rules)
 MIB = 1024 * 1024
 
 
-# 期望名取自旧番号测试、JAV 分析测试和默认站标去噪规则。
+# 期望名取自旧番号测试与 JAV 分析测试；站点域名、非番号前缀和去噪边界来自用户决定。
 @pytest.mark.parametrize(
     ("original", "serial", "rebuilt"),
     [
@@ -30,7 +30,16 @@ MIB = 1024 * 1024
         ("AB-12345.mp4", None, "AB-12345.mp4"),
         ("ABC-１２３.mp4", None, "ABC-１２３.mp4"),
         ("ABC-123４.mp4", None, "ABC-123４.mp4"),
-        ("site_bbs-2048.com_ABC-123.mp4", "ABC-123", "ABC-123 site_.com-serialId.mp4"),
+        ("hhd800.com@SDAB-047.mp4", "SDAB-047", "SDAB-047.mp4"),
+        ("[site-123.com]ABC-123-C.mp4", "ABC-123", "ABC-123 C.mp4"),
+        ("ABC-123-site.com.mp4", "ABC-123", "ABC-123 site.com.mp4"),
+        ("hhd800.com.mp4", None, "hhd800.com.mp4"),
+        ("Call.me ABC-123.mp4", "ABC-123", "ABC-123 Call.me-serialId.mp4"),
+        ("HD1080 SDAB-047.mp4", "SDAB-047", "SDAB-047 HD1080-serialId.mp4"),
+        ("IMG_1234.jpg", None, "IMG_1234.jpg"),
+        ("SPP-168.mp4", "SPP-168", "SPP-168.mp4"),
+        ("PP-168 ABC-123.mp4", "ABC-123", "ABC-123.mp4"),
+        ("ABC123 foo-456.mp4", "ABC-123", "ABC-123 foo-456.mp4"),
         ("foo ABC-123 中文字幕.MP4", "ABC-123", "ABC-123 foo-serialId-中文字幕.MP4"),
         (
             "x" + "中" * 79 + " ABC-123 tail.mp4",
@@ -40,11 +49,25 @@ MIB = 1024 * 1024
     ],
 )
 def test_serial_and_rebuilt_filename(original: str, serial: str | None, rebuilt: str) -> None:
-    kwargs = {"strip_substrings": rules.DEFAULT_JAV_FILENAME_STRIP_SUBSTRINGS}
-    recognized = rules.recognize_serial_id(original, **kwargs)
-    filename, embedded = rules.generate_jav_filename(original, **kwargs)
+    recognized = rules.recognize_serial_id(original)
+    filename, embedded = rules.generate_jav_filename(original)
     assert (str(recognized) if recognized else None) == serial
     assert (filename, embedded) == (rebuilt, recognized)
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (["CD1", "SDAB-047 中文", "ABC-123"], "SDAB-047"),
+        (["SDAB-047-1080p"], "SDAB-047"),
+        (["SDAB-001~SDAB-050", "ABC-123"], None),
+        (["SDAB-001-050"], None),
+        (["show"], None),
+    ],
+)
+def test_directory_serial(names: list[str], expected: str | None) -> None:
+    serial = rules.directory_serial_id(names)
+    assert (str(serial) if serial else None) == expected
 
 
 @pytest.mark.parametrize(
@@ -94,12 +117,17 @@ def snapshot(root: Path) -> dict[str, tuple[int, int] | None]:
     return result
 
 
-# 路由来自旧管线默认配置。待删除路径用固定占位段表示计划时间。
+# 路由来自旧管线默认配置和用户决定的改进。待删除路径用固定占位段表示计划时间。
 JAV = {
     "inbox/sub/ABC-123_video.mp4": (200 * MIB, "sorted/A/AB/ABC/ABC-123 video-jfk-xxxx.mp4"),
     "sorted/A/AB/ABC/ABC-123 video.mp4": (1, "sorted/A/AB/ABC/ABC-123 video.mp4"),
-    "inbox/SPP-168.mp4": (200 * MIB, "unsorted/SPP-168.mp4"),
-    "inbox/HD1080 SDAB-047.mp4": (200 * MIB, "sorted/H/HD/HD/HD-1080 SDAB-047.mp4"),
+    "inbox/hhd800.com@SDAB-047.mp4": (200 * MIB, "sorted/S/SD/SDAB/SDAB-047.mp4"),
+    "inbox/SDAB-048/1.mp4": (200 * MIB, "sorted/S/SD/SDAB/SDAB-048 1.mp4"),
+    "inbox/SDAB-048/scans/cover.jpg": (1, "sorted/S/SD/SDAB/SDAB-048 cover.jpg"),
+    "inbox/SDAB-048/ABC-321.jpg": (1, "sorted/A/AB/ABC/ABC-321.jpg"),
+    "inbox/SDAB-048/trailer.mp4": (MIB, "pending_delete/RUN/SDAB-048/trailer.mp4"),
+    "inbox/SDAB-001~SDAB-050/1.mp4": (200 * MIB, "unsorted/1.mp4"),
+    "inbox/._ABC-123.jpg": (4096, "pending_delete/RUN/._ABC-123.jpg"),
     "inbox/ABC-456.jpg": (1, "sorted/A/AB/ABC/ABC-456.jpg"),
     "inbox/Z/ABC-789.jpg": (1, "sorted/A/AB/ABC/ABC-789.jpg"),
     "inbox/ABC-789.jpg": (2, "sorted/A/AB/ABC/ABC-789-jfk-xxxx.jpg"),
@@ -120,25 +148,36 @@ RAW = {
         1,
         "files_video_us_vr/LethalHardcoreVR/Lethal.Hardcore.VR.clip.mp4",
     ),
-    "inbox/Private.Ryan.mp4": (1, "files_video_us/Private/Private.Ryan.mp4"),
+    "inbox/Private.24.01.mp4": (1, "files_video_us/Private/Private.24.01.mp4"),
+    "inbox/Saving.Private.Ryan.mp4": (1, "files_video_misc/Saving.Private.Ryan.mp4"),
+    "inbox/pack/Babes.24.mp4": (1, "files_video_us/Babes/pack Babes.24.mp4"),
+    "inbox/SIVR-123 [VR].mp4": (1, "files_video_jav_vr/SIVR-123 [VR].mp4"),
+    "inbox/SDAB-001~SDAB-050/SDAB-007.mp4": (1, "files_video_jav/SDAB-007.mp4"),
+    "inbox/SDAB-049 中文/SDAB-049.mp4": (1, "files_video_jav/SDAB-049 中文 SDAB-049.mp4"),
+    "inbox/show/001.mp4": (1, "files_video_misc/show 001.mp4"),
+    "inbox/m/n/m_n.mp4": (1, "files_video_misc/m_n.mp4"),
+    "inbox/._pack/clip.mp4": (1, "files_video_misc/._pack clip.mp4"),
+    "inbox/mac/clip.mp4": (1, "files_video_misc/mac clip.mp4"),
+    "inbox/mac/.DS_Store": (6148, "pending_delete/RUN/mac/.DS_Store"),
+    "inbox/.DS_Store": (6148, "pending_delete/RUN/.DS_Store"),
     "inbox/JAVR-001.mp4": (1, "files_video_jav_vr/JAVR-001.mp4"),
     "inbox/ABCD-001.mp4": (1, "files_video_jav/ABCD-001.mp4"),
     "inbox/u.txt": (1, "files_misc/u.txt"),
     "inbox/ad_FC2-PPV.zip": (100 * MIB, "files_to_delete/ad_FC2-PPV.zip"),
     "files_misc/old.zip": (1, "files_compressed/old.zip"),
     "inbox/a.mp3": (1, "files_audio/a.mp3"),
-    "inbox/abc/def/ghi/clip0.mp4": (1, "files_video_misc/abc_def_ghi_clip0.mp4"),
-    "inbox/p/q/x.jpg": (1, "files_pic/p_q_x.jpg"),
+    "inbox/abc/def/ghi/clip0.mp4": (1, "files_video_misc/abc def ghi clip0.mp4"),
+    "inbox/p/q/x.jpg": (1, "files_pic/p q x.jpg"),
     "inbox/album/a.jpg": (1, "folders_pic/album/a.jpg"),
     "inbox/album/deep/b.jpg": (1, "folders_pic/album/deep/b.jpg"),
     "inbox/album/deep/ad.txt": (1, "pending_delete/RUN/album/deep/ad.txt"),
     "inbox/trash-FC2-PPV/kept.mp4": (1, "folders_to_delete/trash-FC2-PPV/kept.mp4"),
     "inbox/release/release.mp4": (1024 * MIB, "files_video_misc/release.mp4"),
     "inbox/release/release.srt": (1, "files_video_misc/release.srt"),
-    "inbox/release/sample.mp4": (300 * MIB - 1, "files_to_delete/release_sample.mp4"),
-    "inbox/release/shot0.jpg": (1, "files_to_delete/release_shot0.jpg"),
-    "inbox/release/shot1.jpg": (1, "files_to_delete/release_shot1.jpg"),
-    "inbox/release/shot2.jpg": (1, "files_to_delete/release_shot2.jpg"),
+    "inbox/release/sample.mp4": (300 * MIB - 1, "files_to_delete/release sample.mp4"),
+    "inbox/release/shot0.jpg": (1, "files_to_delete/release shot0.jpg"),
+    "inbox/release/shot1.jpg": (1, "files_to_delete/release shot1.jpg"),
+    "inbox/release/shot2.jpg": (1, "files_to_delete/release shot2.jpg"),
 }
 
 

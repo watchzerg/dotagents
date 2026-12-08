@@ -4,7 +4,7 @@ description: "Organize downloads with the JAV or Raw pipeline and a reversible p
 disable-model-invocation: true
 ---
 
-1. 确认模式、来源目录和目标目录。缺哪项就问用户，模式不猜。`raw` 给混杂下载分类。`jav` 按番号归档，会把小于 200 MiB 的视频和没有番号的图片列为待删除，不适合混杂目录。两个目录必须已存在且在同一个盘或同一个 SMB 共享内。
+1. 确认模式、来源目录和目标目录。缺哪项就问用户，模式不猜。`raw` 给混杂下载分类。`jav` 按番号归档，文件名没有番号时用所在目录名的番号，会把小于 200 MiB 的视频和没有番号的图片列为待删除，不适合混杂目录。两个目录必须已存在且在同一个盘或同一个 SMB 共享内。
 2. 用 Python 3.14+ 运行脚本。将 `<脚本>` 替换为本 skill 下 `scripts/organize_downloads.py` 的绝对路径，计划放会话临时目录，每次用新文件名。
 
    ```sh

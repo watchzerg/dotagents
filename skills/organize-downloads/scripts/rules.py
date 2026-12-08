@@ -1,4 +1,4 @@
-"""从 bangou-shelf 移植的默认分类规则与文件名转换。"""
+"""下载整理的分类规则与文件名转换，源自 bangou-shelf。"""
 
 import re
 import unicodedata
@@ -629,42 +629,85 @@ JAV_SERIAL_PATTERN = re.compile(
 )
 
 
-def strip_filename_noise(filename: str, substrings: tuple[str, ...]) -> str:
-    """忽略大小写，移除站标等子串的每次出现。"""
-    result = filename
-    for token in substrings:
-        result = re.sub(re.escape(token), "", result, flags=re.IGNORECASE)
-    return result
+# 保守名单：只收画质、相机和分段用语。更短的常见缩写（如 CD、EP）可能是真实番号前缀，不收。
+NON_SERIAL_PREFIXES: frozenset[str] = frozenset(
+    "HD FHD UHD IMG DSC DSCN DSCF GOPR MVI VID PXL PART DISC DISK MOVIE SCENE LESSON".split()
+)
+
+_NOISE_PATTERN = re.compile(
+    "|".join(
+        rf"(?<![a-z]){re.escape(token)}(?!\d)" for token in DEFAULT_JAV_FILENAME_STRIP_SUBSTRINGS
+    ),
+    re.IGNORECASE,
+)
 
 
-def match_serial_id(filename: str) -> tuple[SerialId, int, int] | None:
-    """返回番号及其在原文中的半开区间。"""
-    pos = 0
-    while pos <= len(filename):
-        m = JAV_SERIAL_PATTERN.search(filename, pos)
-        if m is None:
-            return None
+def _domain_pattern(label: str) -> re.Pattern[str]:
+    # 有 www. 或 @ 佐证时才认 me、tv 这类后缀，否则会删掉 `Call.me` 这样的标题文字。
+    common = "com|net|org|cc|xyz"
+    wide = f"{common}|me|tv|la|vip|club|info|top"
+    return re.compile(
+        rf"(?<![a-z0-9-])(?:{label}\.)+(?:{wide})@"
+        rf"|(?<![a-z0-9-])www\.(?:{label}\.)+(?:{wide})(?![a-z0-9])"
+        rf"|(?:\.|(?<![a-z0-9-])){label}\.(?:{common})(?![a-z0-9])",
+        re.IGNORECASE,
+    )
 
-        raw = m.group(2)
-        if not serial_number_raw_is_valid(raw):
+
+# 域名可以含横线（`site-123.com_ABC-123`），横线也可能只是番号与站名的分隔（`ABC-123-site.com`）。
+_DOMAIN_PATTERNS = (_domain_pattern("[a-z0-9-]+"), _domain_pattern("[a-z0-9]+"))
+_EMPTY_BRACKETS = re.compile(r"\[\s*\]|【\s*】|\(\s*\)|（\s*）")
+
+
+def match_serial_id(text: str, pos: int = 0) -> tuple[SerialId, int, int] | None:
+    """从 `pos` 起找第一个番号，返回番号及其在原文中的半开区间。"""
+    while m := JAV_SERIAL_PATTERN.search(text, pos):
+        prefix, raw = m.group(1).upper(), m.group(2)
+        if prefix in NON_SERIAL_PREFIXES or not serial_number_raw_is_valid(raw):
             pos = m.start() + 1
             continue
-
         # 至少保留三位数字，超过三位时去掉多余的前导零。
-        number = raw.lstrip("0").zfill(3)
-        return SerialId(prefix=m.group(1).upper(), number=number), m.start(), m.end()
-
+        return SerialId(prefix, raw.lstrip("0").zfill(3)), m.start(), m.end()
     return None
 
 
-def recognize_serial_id(
-    filename: str,
-    *,
-    strip_substrings: tuple[str, ...] = (),
-) -> SerialId | None:
-    """从文件名识别番号：先按 `strip_substrings` 去噪再匹配；未识别返回 None。"""
-    matched = match_serial_id(strip_filename_noise(filename, strip_substrings))
+def strip_filename_noise(filename: str) -> str:
+    """移除站标与站点域名。域名含不含横线有歧义时，取能识别出番号的一种。"""
+    base = _NOISE_PATTERN.sub("", filename)
+    results = []
+    for pattern in _DOMAIN_PATTERNS:
+        result, count = pattern.subn("", base)
+        if count:
+            result = _EMPTY_BRACKETS.sub("", result)
+        if match_serial_id(result):
+            return result
+        results.append(result)
+    return results[0]
+
+
+def recognize_serial_id(filename: str) -> SerialId | None:
+    matched = match_serial_id(strip_filename_noise(filename))
     return matched[0] if matched else None
+
+
+# `SDAB-001~050`、`SDAB-001-050` 是合集范围；`SDAB-047-720p` 不是。
+_SERIAL_RANGE_TAIL = re.compile(r"\s*[-~～至到]\s*\d{3,5}(?![\dp])", re.IGNORECASE)
+
+
+def directory_serial_id(names: list[str]) -> SerialId | None:
+    """从最近一层起找目录名中的番号。最近的番号目录是多部作品的合集时不用。"""
+    for name in names:
+        working = strip_filename_noise(name)
+        found: set[SerialId] = set()
+        pos = 0
+        while matched := match_serial_id(working, pos):
+            serial_id, _, pos = matched
+            if _SERIAL_RANGE_TAIL.match(working, pos):
+                return None
+            found.add(serial_id)
+        if found:
+            return found.pop() if len(found) == 1 else None
+    return None
 
 
 MAX_FILENAME_BYTES = 255
@@ -701,18 +744,23 @@ FILENAME_SEPARATORS = " -_@#"
 
 
 def generate_jav_filename(
-    filename: str,
-    *,
-    strip_substrings: tuple[str, ...] = (),
+    filename: str, directory_serial: SerialId | None = None
 ) -> tuple[str, SerialId | None]:
-    """先去噪再识别番号，无匹配时保留原名。将番号提到开头，原位置用 -serialId 标记。"""
+    """先去噪再识别番号，将番号提到开头，原位置用 -serialId 标记。
+
+    文件名没有番号时在开头加目录的番号，目录也没有时保留原名。
+    """
     path = Path(filename)
     suffix = path.suffix
 
-    working = strip_filename_noise(filename, strip_substrings)
+    working = strip_filename_noise(filename)
     matched = match_serial_id(working)
     if matched is None:
-        return filename, None
+        if directory_serial is None:
+            return filename, None
+        rest = working.removesuffix(suffix).strip(FILENAME_SEPARATORS)
+        name = f"{directory_serial} {rest}" if rest else str(directory_serial)
+        return normalize_move_basename(name + suffix), directory_serial
     serial_id, start, end = matched
 
     part1 = working[:start]
@@ -762,13 +810,13 @@ CHAIN_SEGMENT_SHORT_CHARS = 10
 
 
 def merge_chain_segments_to_basename(segments: list[str]) -> str | None:
-    """用下划线合并目录段。超长时至少保留每段的前十字，放不下则跳过。"""
+    """用空格合并目录段，避免 `show/001` 拼成番号形状。超长时至少保留每段的前十字，放不下则跳过。"""
     n = len(segments)
     sep_bytes = max(0, n - 1)
     enc_lens = [len(s.encode()) for s in segments]
     total_raw = sum(enc_lens) + sep_bytes
     if total_raw <= MAX_FILENAME_BYTES:
-        return "_".join(segments)
+        return " ".join(segments)
     return _merge_oversized_chain_segments(
         segments,
         enc_lens=enc_lens,
@@ -819,7 +867,7 @@ def _merge_oversized_chain_segments(
     for k, seg_idx in enumerate(long_indices):
         parts[seg_idx] = truncate_utf8_to_max_bytes(segments[seg_idx], targets[k])
 
-    merged = "_".join(parts)
+    merged = " ".join(parts)
     if len(merged.encode()) > MAX_FILENAME_BYTES:
         return None
     return merged
@@ -842,29 +890,43 @@ _US_KW_ORDERED: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
 )
 
 
-def _first_keyword_match(
-    stem: str,
-    ordered: tuple[tuple[str, tuple[str, ...]], ...],
-) -> str | None:
-    for original_kw, variants in ordered:
-        if name_matches_any_keyword(stem, variants):
-            return original_kw
-    return None
+# 普通英文单词，只有出现在名称开头才算片商。
+_LEADING_ONLY_KEYWORDS = frozenset({"Private", "Babes", "Kink", "Taboo"})
+# 通用 VR 字样，日本 VR 番号优先于它们。
+_GENERIC_VR_KEYWORDS = frozenset({"SLR", "VR"})
 
 
-def classify_video_bucket_and_subdir(stem: str) -> tuple[str, str | None, SerialId | None]:
-    """先按桶顺序匹配关键字，再识别番号。关键字命中时用原始关键字作为子目录名。"""
+def _starts_with_keyword(name: str, keyword: str) -> bool:
+    text = normalize_for_match(name)
+    start = next((i for i, ch in enumerate(text) if not _is_token_boundary_char(ch)), len(text))
+    rest = text[start:].removeprefix(normalize_for_match(keyword))
+    return rest != text[start:] and (not rest or _is_token_boundary_char(rest[0]))
+
+
+def classify_video_bucket_and_subdir(
+    stem: str, original_stem: str
+) -> tuple[str, str | None, SerialId | None]:
+    """先按桶顺序匹配关键字，再识别番号。关键字命中时用原始关键字作为子目录名。
+
+    `original_stem` 是拼接目录名之前的名称，用于判断片商是否在开头。
+    """
+    serial_id = recognize_serial_id(stem)
+    is_jav_vr = serial_id is not None and serial_id.prefix in DEFAULT_JAV_VR_SERIAL_PREFIXES
     for bucket, ordered in (
         ("movie", _MOVIE_KW_ORDERED),
         ("us_vr", _US_VR_KW_ORDERED),
         ("us", _US_KW_ORDERED),
     ):
-        keyword = _first_keyword_match(stem, ordered)
-        if keyword is not None:
+        for keyword, variants in ordered:
+            if not name_matches_any_keyword(stem, variants):
+                continue
+            if keyword in _GENERIC_VR_KEYWORDS and is_jav_vr:
+                return "jav_vr", None, serial_id
+            if keyword in _LEADING_ONLY_KEYWORDS and not any(
+                _starts_with_keyword(name, keyword) for name in (stem, original_stem)
+            ):
+                continue
             return bucket, keyword, None
-    serial_id = recognize_serial_id(stem, strip_substrings=DEFAULT_JAV_FILENAME_STRIP_SUBSTRINGS)
-    if serial_id is not None:
-        if serial_id.prefix in DEFAULT_JAV_VR_SERIAL_PREFIXES:
-            return "jav_vr", None, serial_id
-        return "jav", None, serial_id
-    return "misc", None, None
+    if serial_id is None:
+        return "misc", None, None
+    return "jav_vr" if is_jav_vr else "jav", None, serial_id
