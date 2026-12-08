@@ -32,6 +32,7 @@ setup 先检查全部入口：已有正确链接跳过，可以重复执行；�
 | [`/prune-tests`](skills/prune-tests/SKILL.md) | 按项目的 core/full 分层大幅精简测试，跑无筛选门禁验证并写回保留范围。 | 用户级 |
 | [`/dedupe-images`](skills/dedupe-images/SKILL.md) | 图片库去重：清理非图片杂项，按内容哈希找出重复的图片与目录；有把握的移入回收站，拿不准的整理成案例由用户确认。不做相似图片识别；需要 macOS 15+ 或 Linux。 | 用户级 |
 | [`/organize-comics`](skills/organize-comics/SKILL.md) | 整理漫画库，支持“作者/作品”两层与平铺两种布局：去掉多余嵌套，统一作者前缀与语言后缀；传入父目录时，还会把平铺库中的常见作者汇聚到作者库，2D 与 3D 各自汇聚。先列计划供确认，执行后可撤销。不去重，重名的加后缀留给 `/dedupe-images`。 | 用户级 |
+| [`/organize-downloads`](skills/organize-downloads/SKILL.md) | 用 JAV 番号归档或 Raw 下载分类规则整理同盘目录。先确认计划，执行后可按日志撤销。 | 用户级 |
 | [`/setup-project`](skills/setup-project/SKILL.md) | 初始化或补齐目标项目的 Beads、标准化文档结构与工具链（uv、Node、Swift 任意组合）及 `gate-core` / `gate-full` 门禁，并收敛已有文档。 | 用户级 |
 | [`/acceptance`](skills/acceptance/SKILL.md) | 在本机真实环境按行为文档完整验收功能，偏差就地修复并重跑，直到零修复全量通过后写验收记录。推荐配合 `/goal /acceptance 直到打印"验收完成"，最多 80 轮` 运行。 | 用户级 |
 | [`/roam`](skills/roam/SKILL.md) | 换机同步总目录下的全部项目：`push` 汇总确认后提交，再 git push 与 `bd dolt push`；`pull` 快进或无冲突 rebase，再 `bd dolt pull`（新 clone 用 `bd bootstrap`）。冲突时回滚并跳过，最后汇总。 | 用户级 |
@@ -94,12 +95,14 @@ dotagents/
 │   ├── docs-audit/                 # 文档漂移审计
 │   ├── optimize/                   # 项目优化流水线（主题规则表与 spec、拆票、实施的参考文件）
 │   ├── organize-comics/            # 漫画目录整理（scan/plan/gather/apply/undo 脚本）
+│   ├── organize-downloads/         # 下载目录整理（JAV / Raw，支持 plan/apply/undo）
 │   ├── prune-tests/                # 测试精简
 │   ├── roam/                       # 换机同步（roam.py 负责检查、push、pull）
 │   └── setup-project/              # 项目初始化（Beads、文档结构模板、工具链模板）
 ├── .beads/                         # Beads 票据的配置与 git hooks，数据库不进 git
 ├── docs/agents/issue-tracker.md    # 票据操作说明，用 bd 前阅读
 ├── docs/testing.md                 # 本仓库测试的保留范围，删改测试前阅读
+├── docs/research/                  # 不属于某个 skill 的调研，每个主题一个文件
 ├── docs/skills/<name>/             # 各 skill 的设计说明与调研，维护者阅读
 ├── tests/                          # 安装器测试与各 skill 脚本测试（tests/<name>/）
 ├── mise.toml / mise.lock           # uv 版本 line 与精确版本，以及开发任务
