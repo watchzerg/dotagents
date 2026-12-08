@@ -10,7 +10,7 @@
 
 | 层 | 内容 | 运行位置 | 作用 |
 | --- | --- | --- | --- |
-| 仓库维护 | 根目录 `AGENTS.md`、`docs/`、`tests/`、`mise.toml`、`mise-tasks/`、`pyproject.toml` | 仅本 checkout，需要开发环境 | 约束并验证本仓库自身的开发 |
+| 仓库维护 | 根目录 `AGENTS.md`、`docs/`、`.beads/`、`tests/`、`mise.toml`、`mise-tasks/`、`pyproject.toml` | 仅本 checkout，需要开发环境 | 约束并验证本仓库自身的开发 |
 | 安装器 | `.agents/skills/setup-dotagents/`、`.agents/skills/setup-harness/`（`.claude/skills` 是指向 `.agents/skills` 的软链接） | 仅本 checkout，只需 Python 3.14+ 标准库 | 把用户级内容软链接到当前用户环境（含 Codex 全局规则入口），并写入 harness 配置项 |
 | 用户级内容 | `global/AGENTS.md`、`skills/`、`harness/` | 安装后，在目标机器的任意项目中 | 跨项目生效的个人规则、skills 与 harness 配置（如 statusline 脚本） |
 
@@ -29,6 +29,7 @@
 ## 维护边界
 
 - `skills/` 只收录个人维护的 skills，每个 skill 独立成目录，以 `SKILL.md` 为入口。修改某个 skill 前先读 `docs/skills/<name>/design.md`（如有），完成后把新的决策和待验收项记回该文件；新 skill 若有代码与 git 历史看不出的决策，新建该文件。
+- 待办与后续工作用 Beads（`bd` CLI）管理，不写成 Markdown 待办文件。查找、创建、认领、更新或关闭票据，以及 `bd` 报找不到数据库时，先读 `docs/agents/issue-tracker.md`。
 - 第三方 skills（如 `npx skills` 安装的）、系统 skills、插件缓存、认证信息及会话数据不纳入本仓库。
 - 移动或重命名已安装的文件、目录时，同步检查对应软链接与 `README.md` 的映射。
 - 目录职责或加载关系变化时，同步更新本文件与 `README.md`。
