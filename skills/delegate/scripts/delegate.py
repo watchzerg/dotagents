@@ -2,6 +2,8 @@
 """把一个执行任务交给本机的外部 CLI agent（worker），按 codex → agy → grok 的顺序降级。
 
 只有 worker 不可用（未安装、配额耗尽、未登录）时才换下一个；任务失败或超时直接返回，不重跑。
+只在错误信息中识别配额和登录问题。若 Git 快照显示工作区已变化，直接返回失败。
+--read-only 用于只读任务，只有 codex 能通过沙箱强制只读。
 stdout 输出一个 JSON 汇总，worker 的原始输出写进日志目录。
 退出码：0 有 worker 完成任务；1 任务失败、超时或全部 worker 不可用；2 参数错误或在 worker 内被调用。
 """
@@ -34,7 +36,12 @@ class Worker:
     quota_markers: tuple[str, ...]
     auth_markers: tuple[str, ...]
 
-    def command(self, cwd: Path, prompt_file: Path, last_file: Path, timeout: int) -> list[str]:
+    def command(
+        self, cwd: Path, prompt_file: Path, last_file: Path, timeout: int, read_only: bool
+    ) -> list[str]:
+        raise NotImplementedError
+
+    def error_text(self, run: Run) -> str:
         raise NotImplementedError
 
     def stdin(self, prompt: str) -> str | None:
@@ -46,11 +53,21 @@ class Worker:
 
 
 class Codex(Worker):
-    def command(self, cwd, prompt_file, last_file, timeout):
+    def command(self, cwd, prompt_file, last_file, timeout, read_only):
         return [
-            "codex", "exec", "-C", str(cwd), "-s", "workspace-write",
+            "codex", "exec", "-C", str(cwd), "-s", "read-only" if read_only else "workspace-write",
             "--skip-git-repo-check", "--json", "-o", str(last_file), "-",
         ]  # fmt: skip
+
+    def error_text(self, run):
+        errors = [run.stderr]
+        for line in run.stdout.splitlines():
+            match parse_json(line):
+                case {"type": "error", "message": str(message)}:
+                    errors.append(message)
+                case {"type": "turn.failed", "error": {"message": str(message)}}:
+                    errors.append(message)
+        return "\n".join(errors)
 
     def stdin(self, prompt):
         return prompt
@@ -62,7 +79,10 @@ class Codex(Worker):
 
 
 class Agy(Worker):
-    def command(self, cwd, prompt_file, last_file, timeout):
+    def error_text(self, run):
+        return run.stderr + "\n" + str(parse_json(run.stdout).get("error", ""))
+
+    def command(self, cwd, prompt_file, last_file, timeout, read_only):
         # agy 没有 --cwd，由调用方以 cwd 启动；stdin 传 prompt 不可靠，只能作为参数。
         return [
             "agy", "-p", prompt_file.read_text(), "--dangerously-skip-permissions",
@@ -78,7 +98,13 @@ class Agy(Worker):
 
 
 class Grok(Worker):
-    def command(self, cwd, prompt_file, last_file, timeout):
+    def error_text(self, run):
+        data = parse_json(run.stdout)
+        if data.get("type") == "error":
+            return run.stderr + "\n" + str(data.get("message", ""))
+        return run.stderr
+
+    def command(self, cwd, prompt_file, last_file, timeout, read_only):
         # 用 --prompt-file：-p 后面的词与子命令同名时会被当成子命令。
         return [
             "grok", "--prompt-file", str(prompt_file), "--cwd", str(cwd),
@@ -122,7 +148,7 @@ def parse_json(text: str) -> dict:
 
 def classify(worker: Worker, run: Run) -> str:
     """把失败的运行分为 quota、auth 或 failed。只对已判定未完成的运行调用。"""
-    text = (run.stdout + "\n" + run.stderr).replace("’", "'").lower()
+    text = worker.error_text(run).replace("’", "'").lower()
     if any(m in text for m in worker.quota_markers):
         return "quota"
     if any(m in text for m in worker.auth_markers):
@@ -161,7 +187,27 @@ def write_log(log_dir: Path, name: str, cmd: list[str], run: Run | None) -> None
     (log_dir / f"{name}.log").write_text("\n".join(lines))
 
 
-def delegate(cwd: Path, prompt_file: Path, timeout: int, log_dir: Path) -> dict:
+def snapshot(cwd: Path, log_dir: Path) -> str | None:
+    """用临时索引计算整个工作树的哈希，不改动用户的暂存区。"""
+    index = log_dir / "index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+
+    def git(directory: Path, *args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=directory, env=env, stderr=subprocess.DEVNULL, text=True
+        ).removesuffix("\n")
+
+    try:
+        root = Path(git(cwd, "rev-parse", "--show-toplevel"))
+        git(root, "add", "-A")
+        return git(root, "write-tree")
+    except OSError, subprocess.CalledProcessError:
+        return None
+    finally:
+        index.unlink(missing_ok=True)
+
+
+def delegate(cwd: Path, prompt_file: Path, timeout: int, log_dir: Path, read_only: bool) -> dict:
     prompt = prompt_file.read_text()
     attempts = []
     for worker in WORKERS:
@@ -169,8 +215,10 @@ def delegate(cwd: Path, prompt_file: Path, timeout: int, log_dir: Path) -> dict:
             attempts.append({"worker": worker.name, "result": "missing"})
             continue
         last_file = log_dir / f"{worker.name}.last.txt"
-        cmd = worker.command(cwd, prompt_file, last_file, timeout)
+        cmd = worker.command(cwd, prompt_file, last_file, timeout, read_only)
+        before = snapshot(cwd, log_dir)
         run = execute(cmd, cwd, worker.stdin(prompt), timeout)
+        after = snapshot(cwd, log_dir)
         write_log(log_dir, worker.name, cmd, run)
         if run is None:
             attempts.append({"worker": worker.name, "result": "timeout"})
@@ -181,8 +229,11 @@ def delegate(cwd: Path, prompt_file: Path, timeout: int, log_dir: Path) -> dict:
             return summary("done", worker.name, message, attempts, log_dir)
         result = classify(worker, run)
         attempts.append({"worker": worker.name, "result": result})
+        tail = (run.stderr.strip() or run.stdout.strip())[-2000:]
         if result == "failed":
-            tail = (run.stderr.strip() or run.stdout.strip())[-2000:]
+            return summary("failed", worker.name, tail, attempts, log_dir)
+        if before is not None and after is not None and before != after:
+            tail = "工作区已被修改，未降级：" + tail
             return summary("failed", worker.name, tail, attempts, log_dir)
     return summary("unavailable", None, "", attempts, log_dir)
 
@@ -202,6 +253,11 @@ def main() -> int:
     parser.add_argument("--cwd", required=True, type=Path, help="worker 的工作目录")
     parser.add_argument("--prompt-file", required=True, type=Path, help="任务说明文件")
     parser.add_argument("--timeout", type=int, default=1800, help="单个 worker 的超时秒数")
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="用于 code review 等只读任务，只有 codex 能由沙箱强制只读",
+    )
     args = parser.parse_args()
 
     if os.environ.get(GUARD_ENV):
@@ -214,7 +270,7 @@ def main() -> int:
         return 2
 
     log_dir = Path(tempfile.mkdtemp(prefix="delegate-"))
-    result = delegate(cwd, prompt_file, args.timeout, log_dir)
+    result = delegate(cwd, prompt_file, args.timeout, log_dir, args.read_only)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["outcome"] == "done" else 1
 

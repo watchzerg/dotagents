@@ -1,11 +1,12 @@
 """验证 delegate.py 的降级顺序、只在 worker 不可用时降级、结果判定与防转包。
 
-PATH 只含临时目录里的替身 codex、agy、grok；替身按 FAKE_<NAME> 环境变量模拟各种结果，
+PATH 只含 git 和临时目录里的替身 codex、agy、grok；替身按 FAKE_<NAME> 环境变量模拟各种结果，
 并把收到的 DOTAGENTS_DELEGATED 值记进调用日志。
 """
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +24,23 @@ with open(os.environ["CALLS"], "a") as f:
 if mode == "slow":
     time.sleep(30)
 if name == "codex":
+    with open(os.environ["ARGV"], "w") as f:
+        json.dump(sys.argv, f)
+    if mode in ("write_quota", "write_auth"):
+        with open("partial.txt", "w") as f:
+            f.write("partial")
+        if mode == "write_auth":
+            print(json.dumps({{"type": "error", "message": "401 Unauthorized"}}))
+            sys.exit(1)
+        mode = "quota"
+    if mode == "command":
+        item = {{"type": "command_execution", "aggregated_output": "401 Unauthorized"}}
+        print(json.dumps({{"type": "item.completed", "item": item}}))
+        mode = "fail"
+    if mode == "turn_failed":
+        print("not JSON")
+        print(json.dumps({{"type": "turn.failed", "error": {{"message": "out of credits"}}}}))
+        sys.exit(1)
     if mode == "ok":
         with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
             f.write("codex done")
@@ -50,6 +68,9 @@ if name == "grok":
 def env(tmp_path: Path) -> dict:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    git = shutil.which("git")
+    assert git
+    (bin_dir / "git").symlink_to(git)
     for name in ("codex", "agy", "grok"):
         fake = bin_dir / name
         fake.write_text(FAKE)
@@ -60,6 +81,10 @@ def env(tmp_path: Path) -> dict:
     return {
         **base,
         "PATH": str(bin_dir),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "TMPDIR": str(tmp_path),
+        "ARGV": str(tmp_path / "argv.json"),
         "CALLS": str(tmp_path / "calls.log"),
         "TMP": str(tmp_path),
     }
@@ -100,6 +125,47 @@ def test_task_failure_does_not_fall_back(env: dict) -> None:
     assert (code, out["outcome"], out["worker"]) == (1, "failed", "codex")
     assert "boom" in out["message"]
     assert calls == ["codex 1"]
+
+
+@pytest.mark.parametrize("result", ["quota", "auth"])
+def test_workspace_change_stops_fallback(env: dict, result: str) -> None:
+    work = Path(env["TMP"]) / "work"
+    subprocess.run(["git", "init", "-q"], cwd=work, env=env, check=True)
+    code, out, calls = delegate(env, codex=f"write_{result}")
+    assert (code, out["outcome"], out["worker"]) == (1, "failed", "codex")
+    assert results(out) == [("codex", result)]
+    assert out["message"].startswith("工作区已被修改，未降级：")
+    assert calls == ["codex 1"]
+    assert not (work / ".git/index").exists()
+    assert not (Path(out["log_dir"]) / "index").exists()
+
+
+def test_write_outside_git_still_falls_back(env: dict) -> None:
+    code, out, calls = delegate(env, codex="write_quota")
+    assert (Path(env["TMP"]) / "work/partial.txt").exists()
+    assert (code, out["worker"]) == (0, "agy")
+    assert calls == ["codex 1", "agy 1"]
+
+
+def test_command_output_is_not_an_auth_error(env: dict) -> None:
+    code, out, calls = delegate(env, codex="command")
+    assert (code, out["outcome"], out["message"]) == (1, "failed", "boom")
+    assert calls == ["codex 1"]
+
+
+def test_turn_failed_quota_falls_back(env: dict) -> None:
+    work = Path(env["TMP"]) / "work"
+    subprocess.run(["git", "init", "-q"], cwd=work, env=env, check=True)
+    code, out, _ = delegate(env, codex="turn_failed")
+    assert code == 0
+    assert results(out) == [("codex", "quota"), ("agy", "done")]
+
+
+def test_read_only_sandbox(env: dict) -> None:
+    code, out, _ = delegate(env, "--read-only")
+    assert (code, out["worker"]) == (0, "codex")
+    argv = json.loads(Path(env["ARGV"]).read_text())
+    assert argv[argv.index("-s") + 1] == "read-only"
 
 
 def test_agy_error_status_with_exit_zero_is_failure(env: dict) -> None:

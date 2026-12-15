@@ -87,6 +87,18 @@ Claude Code 主会话负责设计、规划和调度。执行类子任务交给�
 - 真实 CLI 的调用不写成自动化测试，留到验收。
 - 测试中的配额、认证文案取自 research.md；真实文案核对后若有出入，同时改脚本与测试。
 
+## 扩展：code review 委派与子 agent 兜底（2026-12-15）
+
+- **code review 也委派给 worker。** 任务说明写明只读、给出 diff 范围，回复逐条列出 `文件:行号`、问题、触发条件、严重程度。Claude 先用 `git status` 确认工作区未被改动，再逐条核实，成立的问题再按修复任务委派或自己修。脚本不区分任务类型，不需要改动；codex 的 `workspace-write` 沙箱不阻止只读任务。
+- **所有 worker 都不可用时，改派 Claude Code 进程内子 agent（Agent 工具），不用 `claude -p`。**
+  - Agent 工具能显式指定 `model`，能在后台运行并发完成通知，能用 SendMessage 追问。`claude -p` 要自己处理权限、输出与超时，而且和主会话用同一份 Claude 额度，不多出额度。
+  - 模型按全局规则显式指定：常规执行任务用 sonnet，跨多文件的复杂实现与 code review 用 opus，不用 Fable 系列。
+  - 小任务仍由主会话自己做。
+- **review 任务用 `--read-only`**：codex 改用 `-s read-only` 沙箱，只读由沙箱强制；agy、grok 没有对应沙箱，靠任务说明约束和 Claude 事后 `git status` 检查。
+- **中途额度耗尽不降级**：脚本在每个 worker 运行前后，用临时 index 计算整个工作树（含未跟踪文件）的 tree hash。判为 quota/auth 但工作区已变化时，返回 `failed`，不换下一个 worker，避免在半成品上叠加改动。`--cwd` 不在 git 仓库内时无法判断，照旧降级。
+- **配额、登录文案只在错误信息里匹配**：原先在整个 stdout 里匹配，codex `--json` 的 stdout 含命令输出（如读到的源码），任务失败且代码里有 `unauthorized` 等字样时会误判为不可用并降级。现在 codex 只看 stderr 与 JSONL 的 `error`、`turn.failed` 事件，agy 看 stderr 与 JSON `error` 字段，grok 看 stderr 与 `type=error` 的 `message`。
+- **其他 harness 内部的子 agent 不限制。** 用户确认（2026-12-15）：worker 不能再转给外部 CLI（规则 + `DOTAGENTS_DELEGATED`），但可以用自己 harness 内的子 agent。
+
 ## 待验收
 
 已验证（2026-12-02）：用收窄的 PATH 让脚本分别只能找到 codex、agy、grok，各自真实完成一个建文件的小任务（耗时 11 到 24 秒），降级记录、最后回复的提取均正确。
@@ -95,5 +107,8 @@ Claude Code 主会话负责设计、规划和调度。执行类子任务交给�
 - Claude Code 中，全局规则指向 `references/workflow.md` 时，模型是否稳定地 Read 并执行。research.md 用例 d 测的是读 SKILL.md，而且只用 sonnet 跑过一次。
 - agy 是否真的认 `disable-model-invocation`；codex 的 `allow_implicit_invocation: false` 是否只关掉隐式调用。
 - grok、agy 设了 `disable-model-invocation` 后，在 worker 会话中是否确实不会自动触发 delegate。
-- Claude 主会话完整跑通一次：派活 → worker 修改 → Claude 验收 → 提交。
+- ~~Claude 主会话完整跑通一次：派活 → worker 修改 → Claude 验收 → 提交。~~ 2026-12-15 已跑通：本节的三项修复由 codex 实现，Claude 审查 diff 并重跑门禁，一次通过、无需补修。这次是用户明确要求委派，不能证明全局规则会让 Claude 在普通任务中主动委派（见下一条）。
+- 快照用 `git add -A` 把未跟踪文件写成 git 对象，工作目录里有大量未跟踪的大文件时会变慢并占用 `.git` 空间；实际遇到再改。
 - Ubuntu 上未验证。
+- code review 委派：回复格式是否便于逐条核实；agy、grok 做 review 时是否遵守只读约束。codex 的 `--read-only` 已实测（2026-12-15）：让它建文件，它报告目录只读，文件未建出。
+- `unavailable` 时 Claude 是否改派进程内子 agent 并显式指定 `model`。
