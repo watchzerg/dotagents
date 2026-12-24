@@ -12,6 +12,7 @@
 - setup-project：各脚本的新建、已有文件只补缺不覆盖、AGENTS.md 合并、重跑无改动；各 stack 的新项目渲染与 existing 模式；模板 recipe 的 full 判定与 docs-affected、渲染文档通过 docs-check、门禁锁串行；check_docs 的各项规则各一例。
 - roam：push 推送领先分支、只对有 `.beads/` 的项目执行 Dolt；pull 快进、无冲突 rebase、冲突回滚、脏工作区跳过、非当前 main 快进、缺本地库时 bootstrap。
 - delegate：按 codex → agy → grok 降级（配额耗尽、未登录、未安装时）、任务失败与超时不降级、agy 退出码 0 但 `status=ERROR` 判为失败、worker 环境带 `DOTAGENTS_DELEGATED` 且已设置时拒绝运行、git 工作区已被改动时额度耗尽或未登录不降级（非 git 目录照旧降级）、配额与登录文案只在错误信息中识别（命令输出不误判，`turn.failed` 能识别）、`--read-only` 时 codex 用只读沙箱。
+- scan-media-integrity：ffmpeg 现场生成的 MP4、MKV、TS 各判定（ok、随机坏块与零填充判 corrupt 且区间覆盖坏块、moov 表损坏、截断、扩展名与内容不符），白名单外与隐藏文件不记录，续扫跳过未变文件、残缺末行不吞掉新记录。
 
 不再维护：错误输入与前置条件缺失、参数化变体矩阵、平台与挂载边界、系统杂项文件过滤、私有函数与回归细节。
 

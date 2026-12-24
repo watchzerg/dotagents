@@ -26,6 +26,7 @@ setup 先检查全部入口：已有正确链接跳过，可以重复执行；�
 | --- | --- | --- |
 | [`/setup-dotagents`](.agents/skills/setup-dotagents/SKILL.md) | 把本仓库的个人规则和 skills 链接到用户环境，检查并补齐加载入口。 | 仅本仓库 |
 | [`/setup-harness`](.agents/skills/setup-harness/SKILL.md) | 为 PATH 上检测到的 harness 安装状态栏并合并配置项；冲突时零改动，确认后用 `--force` 覆盖。 | 仅本仓库 |
+| [`/scan-media-integrity`](.agents/skills/scan-media-integrity/SKILL.md) | 只读扫描目录下的 MP4/MKV/TS 视频，找出 BT 下载时损坏的块（不读完整个文件），结果记入 JSONL 并支持续扫。需要 PATH 上的 `ffmpeg`。 | 仅本仓库 |
 | [`/commit`](skills/commit/SKILL.md) | 把现有变更提交为一个本地 commit；默认包含全部未忽略变更，不附署名行，不测试、不 push。 | 用户级 |
 | [`/docs-audit`](skills/docs-audit/SKILL.md) | 文档漂移审计：对照源码核对正文（默认随机抽页，传基准时核对改动命中的页面），文档错就地修正，其余转票据。 | 用户级 |
 | [`/optimize`](skills/optimize/SKILL.md) | 项目优化流水线：`arch`、`docs`、`logs` 三个主题按规则表调研，命中项经 spec、拆票、实施、review、门禁后合入，只在建 spec 前停一次。要求目标项目有 Beads 与 `gate-core`、`gate-full`。 | 用户级 |
@@ -84,6 +85,7 @@ dotagents/
 ├── global/AGENTS.md                # 跨项目生效的个人规则，按上表安装
 ├── .agents/skills/setup-dotagents/ # 项目级安装 skill 与链接脚本
 ├── .agents/skills/setup-harness/   # 项目级 harness 配置安装 skill
+├── .agents/skills/scan-media-integrity/ # 项目级视频损坏块扫描工具（脚本可独立运行）
 ├── harness/<harness>/statusline.sh # 各 harness 的 statusline 脚本，按上表链接
 ├── harness/codex/statusline.toml    # Codex CLI 的原生 statusline 配置片段
 ├── .claude/skills -> ../.agents/skills # 软链接，供 Claude Code 发现项目级 skill
