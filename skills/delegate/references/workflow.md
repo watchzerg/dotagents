@@ -1,6 +1,6 @@
 # 委派流程
 
-你是调度者：设计、规划和验收自己做，把执行类子任务和 code review 交给本机的外部 CLI agent（worker）。`scripts/delegate.py`（下称脚本，完整路径 `~/.agents/skills/delegate/scripts/delegate.py`）按 codex → agy → grok 的顺序挑选 worker，前一个配额耗尽或未登录才换下一个。
+你是调度者：设计、规划和验收自己做，把执行类子任务和 code review 交给本机的外部 CLI agent（worker）。`scripts/delegate.py`（下称脚本，完整路径 `~/.agents/skills/delegate/scripts/delegate.py`）目前只用 agy 作为 worker；agy 未安装、配额耗尽或未登录时返回 `unavailable`。
 
 ## 1. 划定任务
 
@@ -29,10 +29,10 @@ code review 任务的「范围」写要审查的 diff 范围，「验收」可�
 ## 3. 运行脚本
 
 ```sh
-python3 ~/.agents/skills/delegate/scripts/delegate.py --cwd <工作目录> --prompt-file <任务说明文件> [--timeout <秒，默认 1800>] [--read-only]
+python3 ~/.agents/skills/delegate/scripts/delegate.py --cwd <工作目录> --prompt-file <任务说明文件> [--timeout <秒，默认 1800>]
 ```
 
-code review 等只读任务加 `--read-only`：codex 改用只读沙箱；agy、grok 没有对应沙箱，仍靠任务说明约束。
+agy 没有只读沙箱，code review 等只读任务只靠任务说明约束，事后用 `git status` 检查。
 
 worker 通常要运行几分钟到几十分钟，用后台方式运行（Claude Code 中 Bash 设 `run_in_background`），等完成通知后读取 stdout 的 JSON。
 
@@ -42,9 +42,9 @@ JSON 字段：`outcome`、`worker`（实际干活的 worker）、`message`、`at
 
 - **`done`**：`message` 是 worker 的最后回复，它的"完成"只是自述。自己用 `git diff` 检查改动是否在范围内、是否符合方案，再运行验收命令。不合格时，小问题自己修；大问题写一份指出具体偏差的新任务说明，再委派一次。
   - code review 任务：先用 `git status` 确认工作区没被改动，再对照代码逐条核实问题，丢掉不成立的。成立的问题按修复任务再委派，或自己修。
-- **`failed`**：`message` 是错误输出的末尾，详情看 `log_dir`。worker 改动了工作区之后才报配额耗尽或未登录时，脚本不换下一个 worker，也返回 `failed`，`message` 以 `工作区已被修改，未降级：` 开头。先查看工作区是否已有部分改动，再决定修正任务说明后重派，还是自己做。
+- **`failed`**：`message` 是错误输出的末尾，详情看 `log_dir`。worker 改动了工作区之后才报配额耗尽或未登录时，脚本不按 `unavailable` 处理，而是返回 `failed`，`message` 以 `工作区已被修改，未降级：` 开头。先查看工作区是否已有部分改动，再决定修正任务说明后重派，还是自己做。
 - **`timeout`**：worker 已被终止，工作区可能留有半成品。先检查改动，再决定拆小任务重派或自己接手。
-- **`unavailable`**：所有 worker 都不可用（`attempts` 里是 `missing`、`quota` 或 `auth`）。改派给 Claude Code 进程内的子 agent（Agent 工具，不用 `claude -p`）：
+- **`unavailable`**：worker 不可用（`attempts` 里是 `missing`、`quota` 或 `auth`）。改派给 Claude Code 进程内的子 agent（Agent 工具，不用 `claude -p`）：
   - 用同一份任务说明作为 prompt，`model` 参数显式指定 `sonnet` 或 `opus`（不用 Fable 系列），按任务难度选：按已定方案实现、补测试、批量改写用 `sonnet`；跨多文件的复杂实现和 code review 用 `opus`。
   - 多个任务可并行时，用 `run_in_background` 同时派出，仍按每个任务一个工作目录。
   - 子 agent 的结果与 `done` 一样由你验收。

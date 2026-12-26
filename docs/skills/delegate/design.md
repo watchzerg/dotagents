@@ -1,6 +1,6 @@
 # delegate 设计说明
 
-Claude Code 主会话负责设计、规划和调度。执行类子任务交给本机的其他 CLI agent（下称 worker），按 codex → agy → grok 的顺序使用：前一个配额耗尽，再换下一个。
+Claude Code 主会话负责设计、规划和调度。执行类子任务交给本机的其他 CLI agent（下称 worker），最初按 codex → agy → grok 的顺序降级；2026-12-26 移除 codex 与 grok，目前只用 agy，见文末「移除 codex 与 grok」一节。下文早期决策中关于 codex、grok 的内容保留为历史记录。
 
 状态：已实现（2026-12-02），尚未在真实会话中验收。各 CLI 的调研依据见 [research.md](research.md)。
 
@@ -98,6 +98,15 @@ Claude Code 主会话负责设计、规划和调度。执行类子任务交给�
 - **中途额度耗尽不降级**：脚本在每个 worker 运行前后，用临时 index 计算整个工作树（含未跟踪文件）的 tree hash。判为 quota/auth 但工作区已变化时，返回 `failed`，不换下一个 worker，避免在半成品上叠加改动。`--cwd` 不在 git 仓库内时无法判断，照旧降级。
 - **配额、登录文案只在错误信息里匹配**：原先在整个 stdout 里匹配，codex `--json` 的 stdout 含命令输出（如读到的源码），任务失败且代码里有 `unauthorized` 等字样时会误判为不可用并降级。现在 codex 只看 stderr 与 JSONL 的 `error`、`turn.failed` 事件，agy 看 stderr 与 JSON `error` 字段，grok 看 stderr 与 `type=error` 的 `message`。
 - **其他 harness 内部的子 agent 不限制。** 用户确认（2026-12-15）：worker 不能再转给外部 CLI（规则 + `DOTAGENTS_DELEGATED`），但可以用自己 harness 内的子 agent。
+
+## 移除 codex 与 grok（2026-12-26）
+
+- 用户的 codex 订阅到期、grok 暂停订阅，worker 只剩 agy。脚本删去 `Codex`、`Grok` 类，测试替身同步去掉。
+- 保留 `WORKERS` 列表与逐个尝试的循环：恢复某个 worker 只需加回它的类和列表项。
+- 工作区快照检查仍保留：agy 改了工作区后才报配额耗尽时返回 `failed`，避免 Claude 按 `unavailable` 改派子 agent，在半成品上叠加改动。
+- `--read-only` 参数一并删除：它只对 codex 的沙箱生效，agy 没有对应沙箱。code review 任务的只读约束只剩任务说明和 Claude 事后的 `git status` 检查。
+- 仍保留 `agents/openai.yaml`：它约束的是 Codex 作为 harness 时的 skill 触发方式，与 worker 无关。
+- 以后恢复 codex 或 grok 时，从 git 历史找回对应的类、`--read-only`（codex）与测试。
 
 ## 待验收
 

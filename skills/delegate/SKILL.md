@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: "Hand an execution or code-review task to a local CLI agent (codex, then agy, then grok as quota runs out; in-process subagent if none is available) and verify the result."
+description: "Hand an execution or code-review task to a local CLI agent (agy; in-process subagent if it is unavailable) and verify the result."
 disable-model-invocation: true
 ---
 
